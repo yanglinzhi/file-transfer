@@ -1,0 +1,31 @@
+# 运行时生成
+uploads/
+history.json
+*.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Node.js
+nodejs/node_modules/
+
+# Rust
+rust/target/
+
+# Go
+go/file-transfer
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
