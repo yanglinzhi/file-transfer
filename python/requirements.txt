@@ -5,3 +5,4 @@ qrcode>=7.0
 pillow>=10.0
 aiofiles>=23.0
 jinja2>=3.0
+websockets>=12.0
