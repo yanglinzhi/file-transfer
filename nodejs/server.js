@@ -29,7 +29,7 @@ if (!fs.existsSync(UPLOAD_DIR)) {
 
 // 解析命令行参数
 const args = process.argv.slice(2);
-let port = 9800;
+let port = parseInt(process.env.PORT, 10) || 9800;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--port' && args[i + 1]) {
     port = parseInt(args[i + 1], 10);
@@ -93,19 +93,33 @@ function isImage(name) {
 }
 
 function cleanupExpired() {
-  const now = Date.now();
   try {
-    for (const f of fs.readdirSync(UPLOAD_DIR)) {
-      const fp = path.join(UPLOAD_DIR, f);
+    const now = Date.now();
+    const entries = fs.readdirSync(UPLOAD_DIR);
+    for (const name of entries) {
+      if (name === 'chunks') continue;
+      const fp = path.join(UPLOAD_DIR, name);
       const stat = fs.statSync(fp);
       if (stat.isFile() && now - stat.mtimeMs > FILE_EXPIRE_HOURS * 3600 * 1000) {
         fs.unlinkSync(fp);
+      }
+    }
+    const CHUNK_DIR = path.join(UPLOAD_DIR, 'chunks');
+    if (fs.existsSync(CHUNK_DIR)) {
+      const chunks = fs.readdirSync(CHUNK_DIR);
+      for (const name of chunks) {
+        const cp = path.join(CHUNK_DIR, name);
+        const stat = fs.statSync(cp);
+        if (stat.isFile() && now - stat.mtimeMs > FILE_EXPIRE_HOURS * 3600 * 1000) {
+          fs.unlinkSync(cp);
+        }
       }
     }
   } catch {}
 }
 
 function getFileInfo(name) {
+  if (name === 'chunks' || name.startsWith('part_')) return null;
   const fp = path.join(UPLOAD_DIR, name);
   try {
     const stat = fs.statSync(fp);
@@ -282,6 +296,86 @@ app.post('/api/upload', upload.single('file'), (req, res) => {
   const info = getFileInfo(name);
   broadcast({ type: 'file_added', file: info });
   res.json({ ok: true, name, size });
+});
+
+const CHUNK_DIR = path.join(UPLOAD_DIR, 'chunks');
+if (!fs.existsSync(CHUNK_DIR)) fs.mkdirSync(CHUNK_DIR, { recursive: true });
+
+// GET /api/upload/check → 检查已上传切片
+app.get('/api/upload/check', (req, res) => {
+  const uploadId = path.basename(req.query.upload_id || '');
+  const totalChunks = parseInt(req.query.total_chunks || '0', 10);
+  const uploadedChunks = [];
+  for (let i = 0; i < totalChunks; i++) {
+    const cp = path.join(CHUNK_DIR, `${uploadId}_${i}.done`);
+    if (fs.existsSync(cp)) uploadedChunks.push(i);
+  }
+  res.json({ upload_id: uploadId, total_chunks: totalChunks, uploaded_chunks: uploadedChunks });
+});
+
+// POST /api/upload/chunk → 直写偏移量分片(0秒合并)
+app.post('/api/upload/chunk', (req, res) => {
+  const uploadId = path.basename(req.query.upload_id || '');
+  const chunkIndex = parseInt(req.query.chunk_index || '0', 10);
+  const chunkSize = parseInt(req.query.chunk_size || String(32 * 1024 * 1024), 10);
+  const partPath = path.join(CHUNK_DIR, `part_${uploadId}`);
+  const offset = chunkIndex * chunkSize;
+
+  const buffers = [];
+  req.on('data', chunk => buffers.push(chunk));
+  req.on('end', () => {
+    try {
+      const data = Buffer.concat(buffers);
+      const fd = fs.openSync(partPath, fs.constants.O_CREAT | fs.constants.O_WRONLY);
+      fs.writeSync(fd, data, 0, data.length, offset);
+      fs.closeSync(fd);
+
+      const doneFlag = path.join(CHUNK_DIR, `${uploadId}_${chunkIndex}.done`);
+      fs.writeFileSync(doneFlag, '');
+      res.json({ ok: true, chunk_index: chunkIndex });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+});
+
+// POST /api/upload/merge → 0秒合并分片
+app.post('/api/upload/merge', (req, res) => {
+  const { upload_id, filename, total_chunks } = req.body || {};
+  if (!upload_id || !filename || total_chunks === undefined) {
+    return res.status(400).json({ error: '缺少合并所需参数' });
+  }
+
+  const uploadId = path.basename(upload_id);
+  const safeName = path.basename(filename);
+  const partPath = path.join(CHUNK_DIR, `part_${uploadId}`);
+
+  if (!fs.existsSync(partPath)) {
+    return res.status(400).json({ error: '上传文件流丢失' });
+  }
+
+  const destPath = getUniquePath(path.join(UPLOAD_DIR, safeName));
+
+  try {
+    if (req.body.total_size !== undefined && fs.existsSync(partPath)) {
+      const fd = fs.openSync(partPath, 'r+');
+      fs.ftruncateSync(fd, parseInt(req.body.total_size, 10));
+      fs.closeSync(fd);
+    }
+    fs.renameSync(partPath, destPath);
+    const stat = fs.statSync(destPath);
+
+    for (let i = 0; i < total_chunks; i++) {
+      const cp = path.join(CHUNK_DIR, `${uploadId}_${i}.done`);
+      if (fs.existsSync(cp)) try { fs.unlinkSync(cp); } catch {}
+    }
+
+    const info = getFileInfo(path.basename(destPath));
+    broadcast({ type: 'file_added', file: info });
+    res.json({ ok: true, name: path.basename(destPath), size: stat.size });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // multer 错误处理

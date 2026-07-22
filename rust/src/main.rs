@@ -237,6 +237,24 @@ fn cleanup_expired_sync(upload_dir: &Path) {
             }
         }
     }
+    let chunk_dir = upload_dir.join("chunks");
+    if let Ok(entries) = std::fs::read_dir(&chunk_dir) {
+        for entry in entries.flatten() {
+            if let Ok(metadata) = entry.metadata() {
+                if metadata.is_file() {
+                    let modified = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if now.saturating_sub(modified) > expire_secs {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ─── API 处理器 ────────────────────────────────────────────────────
@@ -261,6 +279,9 @@ async fn server_info(state: web::Data<AppState>) -> HttpResponse {
             if let Ok(metadata) = entry.metadata() {
                 if metadata.is_file() {
                     let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("part_") || name == "chunks" {
+                        continue;
+                    }
                     let size = metadata.len();
                     let modified = metadata
                         .modified()
@@ -308,7 +329,8 @@ async fn health_check(state: web::Data<AppState>) -> HttpResponse {
     if let Ok(entries) = std::fs::read_dir(&state.upload_dir) {
         for entry in entries.flatten() {
             if let Ok(metadata) = entry.metadata() {
-                if metadata.is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if metadata.is_file() && !name.starts_with("part_") {
                     file_count += 1;
                     total_size += metadata.len();
                 }
@@ -466,7 +488,190 @@ async fn upload_file(
         }));
     }
 
-    Ok(HttpResponse::BadRequest().json(serde_json::json!({"error": "未找到文件"})))
+    Ok(HttpResponse::BadRequest().json(serde_json::json!({"error": "缺少文件字段"})))
+}
+
+#[derive(Deserialize)]
+struct ChunkCheckQuery {
+    upload_id: String,
+    total_chunks: usize,
+}
+
+
+
+#[derive(Deserialize)]
+struct ChunkQuery {
+    upload_id: String,
+    chunk_index: usize,
+    #[serde(default = "default_chunk_size")]
+    chunk_size: u64,
+}
+
+fn default_chunk_size() -> u64 {
+    32 * 1024 * 1024
+}
+
+#[derive(Deserialize)]
+struct MergePayload {
+    upload_id: String,
+    filename: String,
+    total_chunks: usize,
+    #[serde(default)]
+    total_size: u64,
+}
+
+// GET /api/upload/check
+async fn check_upload(
+    query: web::Query<ChunkCheckQuery>,
+    state: web::Data<AppState>,
+) -> HttpResponse {
+    let safe_id = Path::new(&query.upload_id)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("invalid");
+    let chunk_dir = state.upload_dir.join("chunks");
+
+    let mut uploaded_chunks = Vec::new();
+    for i in 0..query.total_chunks {
+        let cp = chunk_dir.join(format!("{}_{}.done", safe_id, i));
+        if cp.exists() {
+            uploaded_chunks.push(i);
+        }
+    }
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "upload_id": safe_id,
+        "total_chunks": query.total_chunks,
+        "uploaded_chunks": uploaded_chunks
+    }))
+}
+
+// POST /api/upload/chunk
+async fn upload_chunk(
+    query: web::Query<ChunkQuery>,
+    mut payload: web::Payload,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, Error> {
+    use tokio::io::AsyncSeekExt;
+
+    let safe_id = Path::new(&query.upload_id)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("invalid");
+    let chunk_dir = state.upload_dir.join("chunks");
+    let _ = tokio_fs::create_dir_all(&chunk_dir).await;
+
+    let part_path = chunk_dir.join(format!("part_{}", safe_id));
+    let offset = query.chunk_index as u64 * query.chunk_size;
+
+    let mut file = tokio_fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&part_path)
+        .await?;
+
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+
+    while let Some(chunk) = payload.next().await {
+        let data = chunk?;
+        file.write_all(&data).await?;
+    }
+
+    let done_flag = chunk_dir.join(format!("{}_{}.done", safe_id, query.chunk_index));
+    let _ = tokio_fs::File::create(&done_flag).await;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "chunk_index": query.chunk_index
+    })))
+}
+
+// POST /api/upload/merge
+async fn merge_chunks(
+    body: web::Json<MergePayload>,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, Error> {
+    let safe_id = Path::new(&body.upload_id)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("invalid");
+    let original_filename = Path::new(&body.filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown");
+
+    let chunk_dir = state.upload_dir.join("chunks");
+    let part_path = chunk_dir.join(format!("part_{}", safe_id));
+    if !part_path.exists() {
+        return Ok(HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "上传文件流丢失"
+        })));
+    }
+
+    if body.total_size > 0 {
+        if let Ok(file) = tokio_fs::OpenOptions::new().write(true).open(&part_path).await {
+            let _ = file.set_len(body.total_size).await;
+        }
+    }
+
+    let mut dest_path = state.upload_dir.join(original_filename);
+    if dest_path.exists() {
+        let stem = Path::new(original_filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let ext = Path::new(original_filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e))
+            .unwrap_or_default();
+
+        let mut i: u32 = 1;
+        while dest_path.exists() {
+            let new_name = format!("{}({}){}", stem, i, ext);
+            dest_path = state.upload_dir.join(&new_name);
+            i += 1;
+        }
+    }
+
+    let final_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    tokio_fs::rename(&part_path, &dest_path).await?;
+    let metadata = tokio_fs::metadata(&dest_path).await?;
+    let total_size = metadata.len();
+
+    let chunk_dir = state.upload_dir.join("chunks");
+    for i in 0..body.total_chunks {
+        let done_flag = chunk_dir.join(format!("{}_{}.done", safe_id, i));
+        let _ = tokio_fs::remove_file(&done_flag).await;
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let file_info = serde_json::json!({
+        "name": final_name,
+        "size": total_size,
+        "sizeText": format_size(total_size),
+        "icon": file_icon(&final_name),
+        "isImage": is_image(&final_name),
+        "modified": now,
+        "url": format!("/download/{}", final_name),
+    });
+
+    state.broadcast(&WsMessageOut {
+        msg_type: "file_added".to_string(),
+        data: serde_json::json!({ "file": file_info }),
+    });
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "name": final_name,
+        "size": total_size
+    })))
 }
 
 // GET /download/{filename}
@@ -778,6 +983,9 @@ async fn main() -> std::io::Result<()> {
             .route("/api/qrcode", web::get().to(get_qrcode))
             .route("/api/llm", web::get().to(llm_docs))
             .route("/api/upload", web::post().to(upload_file))
+            .route("/api/upload/check", web::get().to(check_upload))
+            .route("/api/upload/chunk", web::post().to(upload_chunk))
+            .route("/api/upload/merge", web::post().to(merge_chunks))
             .route("/download/{filename:.*}", web::get().to(download_file))
             .route("/api/thumbnail/{filename:.*}", web::get().to(thumbnail))
             .route("/api/file/{filename:.*}", web::delete().to(delete_file))

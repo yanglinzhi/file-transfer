@@ -196,6 +196,15 @@ EOF
 sudo systemctl enable --now file-transfer
 ```
 
+Python 版本亦提供便捷管理控制脚本 `python/ctl`：
+```bash
+cd python
+./ctl status    # 查看状态
+./ctl restart   # 重启服务
+./ctl stop      # 停止服务
+./ctl logs      # 实时日志查看
+```
+
 ## 🤝 贡献
 
 欢迎 PR！请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。

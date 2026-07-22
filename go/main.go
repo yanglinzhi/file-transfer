@@ -1,6 +1,7 @@
 package main
 
 import (
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"flag"
@@ -20,6 +21,9 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
+//go:embed index.html
+var htmlContent string
+
 // ─── 配置 ──────────────────────────────────────────────────────────
 const (
 	VERSION           = "1.0.0"
@@ -30,6 +34,7 @@ const (
 var (
 	uploadDir   string
 	historyFile string
+	chunkDir    string
 	port        int
 )
 
@@ -161,7 +166,7 @@ func getFiles() []FileInfo {
 	entries, _ := os.ReadDir(uploadDir)
 	var files []FileInfo
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), "part_") || entry.Name() == "chunks" {
 			continue
 		}
 		info, err := entry.Info()
@@ -183,150 +188,6 @@ func getFiles() []FileInfo {
 	})
 	return files
 }
-
-// ─── HTML 前端 ─────────────────────────────────────────────────────
-const htmlContent = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>文件中转站</title>
-<style>
-:root{--bg:#f5f7fa;--surface:#fff;--surface2:#f8f9fb;--border:#e8eaed;--text:#1a1a2e;--text2:#6b7280;--text3:#9ca3af;--primary:#4f46e5;--primary-light:#eef2ff;--primary-hover:#4338ca;--success:#10b981;--danger:#ef4444;--shadow-sm:0 1px 3px rgba(0,0,0,.06);--shadow-md:0 4px 16px rgba(0,0,0,.08);--shadow-lg:0 8px 32px rgba(0,0,0,.1);--radius:16px;--radius-sm:10px}
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);min-height:100vh;-webkit-font-smoothing:antialiased}
-.header{background:var(--surface);border-bottom:1px solid var(--border);padding:16px 24px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:100;backdrop-filter:blur(12px)}
-.header-left{display:flex;align-items:center;gap:12px}
-.header-icon{font-size:28px}
-.header-title{font-size:18px;font-weight:700}
-.header-sub{font-size:12px;color:var(--text2)}
-.header-right{display:flex;gap:8px;align-items:center}
-.main{max-width:960px;margin:0 auto;padding:24px 20px 80px;display:grid;gap:20px}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-sm);overflow:hidden;transition:box-shadow .2s}
-.card:hover{box-shadow:var(--shadow-md)}
-.card-head{padding:16px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;background:var(--surface2)}
-.card-head h2{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px}
-.card-body{padding:20px}
-.drop-zone{border:2px dashed var(--border);border-radius:var(--radius-sm);padding:40px 20px;text-align:center;cursor:pointer;transition:all .2s;background:var(--surface2)}
-.drop-zone:hover,.drop-zone.drag-over{border-color:var(--primary);background:var(--primary-light)}
-.drop-zone-icon{font-size:48px;margin-bottom:12px;opacity:.7}
-.drop-zone-text{font-size:15px;color:var(--text2)}
-.drop-zone-hint{font-size:12px;color:var(--text3);margin-top:6px}
-.file-list{display:flex;flex-direction:column;gap:8px}
-.file-item{display:flex;align-items:center;gap:12px;padding:12px 16px;border:1px solid var(--border);border-radius:var(--radius-sm);transition:all .15s;background:var(--surface)}
-.file-item:hover{border-color:var(--primary);background:var(--primary-light)}
-.file-icon{font-size:28px;flex-shrink:0}
-.file-thumb{width:44px;height:44px;border-radius:8px;object-fit:cover;flex-shrink:0;border:1px solid var(--border)}
-.file-info{flex:1;min-width:0}
-.file-name{font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.file-meta{font-size:12px;color:var(--text3);margin-top:2px}
-.file-actions{display:flex;gap:6px;flex-shrink:0}
-.btn{display:inline-flex;align-items:center;gap:6px;padding:8px 16px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font-size:13px;font-weight:500;cursor:pointer;transition:all .15s;text-decoration:none;white-space:nowrap}
-.btn:hover{background:var(--surface2);border-color:var(--primary);color:var(--primary)}
-.btn-sm{padding:5px 10px;font-size:12px}
-.btn-primary{background:var(--primary);color:#fff;border-color:var(--primary)}
-.btn-primary:hover{background:var(--primary-hover);border-color:var(--primary-hover);color:#fff}
-.btn-danger{color:var(--danger)}
-.btn-danger:hover{background:#fef2f2;border-color:var(--danger)}
-.btn-ghost{border:none;background:transparent;padding:6px 10px}
-.btn-ghost:hover{background:var(--surface2)}
-.text-input-area textarea{width:100%;border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;font-size:14px;font-family:inherit;resize:vertical;min-height:80px;outline:none;transition:border-color .2s;background:var(--surface2)}
-.text-input-area textarea:focus{border-color:var(--primary);background:#fff}
-.text-history{display:flex;flex-direction:column;gap:6px;max-height:400px;overflow-y:auto}
-.text-item{display:flex;align-items:flex-start;gap:10px;padding:10px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;transition:all .15s}
-.text-item:hover{border-color:var(--primary);background:var(--primary-light)}
-.text-item-content{flex:1;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-all;max-height:100px;overflow:hidden}
-.text-item-time{font-size:11px;color:var(--text3);white-space:nowrap;padding-top:2px}
-.text-item-copy{opacity:0;transition:opacity .15s;flex-shrink:0}
-.text-item:hover .text-item-copy{opacity:1}
-.modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.4);display:none;place-items:center;z-index:1000;backdrop-filter:blur(4px)}
-.modal-mask.open{display:grid}
-.modal-box{background:var(--surface);border-radius:var(--radius);padding:32px;text-align:center;box-shadow:var(--shadow-lg);max-width:340px;width:90%}
-.modal-box h3{font-size:18px;margin-bottom:8px}
-.modal-box p{font-size:13px;color:var(--text2);margin-bottom:20px}
-.modal-box img{border-radius:8px;margin-bottom:16px}
-.modal-box .url-text{font-size:14px;font-weight:600;color:var(--primary);background:var(--primary-light);padding:10px 16px;border-radius:8px;margin-bottom:16px;user-select:all;cursor:pointer}
-.progress-bar{height:3px;background:var(--border);border-radius:2px;overflow:hidden}
-.progress-bar-inner{height:100%;background:var(--primary);border-radius:2px;transition:width .3s;width:0}
-.toast-container{position:fixed;top:20px;right:20px;z-index:9999;display:flex;flex-direction:column;gap:8px}
-.toast{padding:12px 20px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);box-shadow:var(--shadow-md);font-size:13px;animation:toastIn .3s ease;display:flex;align-items:center;gap:8px}
-.toast.success{border-left:3px solid var(--success)}
-.toast.error{border-left:3px solid var(--danger)}
-@keyframes toastIn{from{opacity:0;transform:translateX(20px)}to{opacity:1;transform:translateX(0)}}
-.empty{text-align:center;padding:32px 20px;color:var(--text3);font-size:14px}
-.empty-icon{font-size:40px;margin-bottom:8px;opacity:.5}
-.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:20px;font-size:11px;font-weight:600;background:var(--primary-light);color:var(--primary)}
-@media(max-width:600px){.main{padding:16px 12px 80px}.card-body{padding:16px}.header{padding:12px 16px}.drop-zone{padding:28px 16px}.file-item{padding:10px 12px}}
-</style>
-</head>
-<body>
-<header class="header">
-  <div class="header-left">
-    <span class="header-icon">📁</span>
-    <div><div class="header-title">文件中转站</div><div class="header-sub" id="serverInfo">加载中...</div></div>
-  </div>
-  <div class="header-right">
-    <button class="btn btn-sm" onclick="showQrCode()">📱 二维码</button>
-    <button class="btn btn-sm btn-danger" onclick="clearAll()">🗑️ 清空</button>
-  </div>
-</header>
-<div class="progress-bar" id="uploadProgress" style="display:none"><div class="progress-bar-inner" id="progressBar"></div></div>
-<main class="main">
-  <div class="card"><div class="card-head"><h2>📤 上传文件</h2></div><div class="card-body">
-    <div class="drop-zone" id="dropZone" onclick="fileInput.click()">
-      <div class="drop-zone-icon">📎</div>
-      <div class="drop-zone-text">拖拽文件到这里，或点击选择</div>
-      <div class="drop-zone-hint">支持任意文件</div>
-    </div>
-    <input type="file" id="fileInput" multiple style="display:none" onchange="handleFiles(this.files)">
-  </div></div>
-  <div class="card"><div class="card-head"><h2>📂 文件列表 <span class="badge" id="fileCount">0</span></h2>
-    <button class="btn btn-sm btn-ghost" onclick="refreshFiles()">🔄 刷新</button></div>
-    <div class="card-body"><div id="fileList" class="file-list"><div class="empty"><div class="empty-icon">📭</div><div>暂无文件</div></div></div></div>
-  </div>
-  <div class="card"><div class="card-head"><h2>💬 文字中转</h2></div><div class="card-body">
-    <div class="text-input-area"><textarea id="textInput" placeholder="输入文字，回车或点击发送..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendText()}"></textarea></div>
-    <div style="display:flex;justify-content:flex-end;margin-top:8px"><button class="btn btn-primary" onclick="sendText()">发送</button></div>
-  </div></div>
-  <div class="card"><div class="card-head"><h2>📋 历史记录 <span class="badge" id="textCount">0</span></h2>
-    <button class="btn btn-sm btn-ghost btn-danger" onclick="clearText()">清空历史</button></div>
-    <div class="card-body"><div id="textHistory" class="text-history"><div class="empty"><div class="empty-icon">📝</div><div>暂无记录</div></div></div></div>
-  </div>
-</main>
-<div class="modal-mask" id="qrModal" onclick="if(event.target===this)closeQr()">
-  <div class="modal-box">
-    <h3>📱 手机扫码访问</h3><p>在同一局域网下扫描二维码</p>
-    <img id="qrImage" width="200" height="200" alt="QR">
-    <div class="url-text" id="qrUrl" onclick="copyText(this.textContent)"></div>
-    <button class="btn" onclick="closeQr()">关闭</button>
-  </div>
-</div>
-<div class="toast-container" id="toastContainer"></div>
-<script>
-let files=[],textHistory=[];
-async function init(){await refreshFiles();connectWs();setupDragDrop()}
-async function refreshFiles(){try{const r=await fetch('/api/info');const d=await r.json();files=d.files||[];textHistory=d.textHistory||[];document.getElementById('serverInfo').textContent=d.ip+' · '+d.fileCount+' 个文件 · '+d.totalSize;renderFiles();renderTextHistory()}catch(e){console.error(e)}}
-async function handleFiles(fl){for(const f of fl)await uploadFile(f);document.getElementById('fileInput').value=''}
-async function uploadFile(file){const form=new FormData();form.append('file',file);const pg=document.getElementById('uploadProgress');const bar=document.getElementById('progressBar');pg.style.display='block';bar.style.width='0%';try{const xhr=new XMLHttpRequest();xhr.upload.onprogress=e=>{if(e.lengthComputable)bar.style.width=Math.round(e.loaded/e.total*100)+'%'};await new Promise((ok,no)=>{xhr.onload=()=>xhr.status===200?ok():no(new Error('上传失败'));xhr.onerror=()=>no(new Error('网络错误'));xhr.open('POST','/api/upload');xhr.send(form)});toast('✅ '+file.name+' 上传成功','success');await refreshFiles()}catch(e){toast('❌ '+e.message,'error')}finally{pg.style.display='none'}}
-async function deleteFile(n){await fetch('/api/file/'+encodeURIComponent(n),{method:'DELETE'});toast('🗑️ 已删除 '+n);await refreshFiles()}
-async function clearAll(){if(!confirm('确认清空所有文件和文字历史？'))return;await fetch('/api/files',{method:'DELETE'});await fetch('/api/text',{method:'DELETE'});toast('🗑️ 已清空');await refreshFiles()}
-async function sendText(){const el=document.getElementById('textInput');const t=el.value.trim();if(!t)return;const f=new URLSearchParams();f.append('text',t);await fetch('/api/text',{method:'POST',body:f});el.value='';toast('✅ 文字已发送','success');await refreshFiles()}
-async function clearText(){await fetch('/api/text',{method:'DELETE'});toast('🗑️ 历史已清空');await refreshFiles()}
-async function showQrCode(){const r=await fetch('/api/qrcode');const d=await r.json();document.getElementById('qrImage').src=d.dataUrl;document.getElementById('qrUrl').textContent=d.url;document.getElementById('qrModal').classList.add('open')}
-function closeQr(){document.getElementById('qrModal').classList.remove('open')}
-function renderFiles(){const el=document.getElementById('fileList');document.getElementById('fileCount').textContent=files.length;if(!files.length){el.innerHTML='<div class="empty"><div class="empty-icon">📭</div><div>暂无文件</div></div>';return}el.innerHTML=files.map(f=>'<div class="file-item">'+(f.isImage?'<img class="file-thumb" src="/api/thumbnail/'+encodeURIComponent(f.name)+'" alt="" onerror="this.outerHTML=\'<span class=file-icon>'+f.icon+'</span>\'">':'<span class="file-icon">'+f.icon+'</span>')+'<div class="file-info"><div class="file-name" title="'+f.name+'">'+f.name+'</div><div class="file-meta">'+f.sizeText+' · '+timeAgo(f.modified)+'</div></div><div class="file-actions"><a class="btn btn-sm" href="'+f.url+'" download>⬇️ 下载</a><button class="btn btn-sm btn-ghost btn-danger" onclick="deleteFile(\''+f.name.replace(/'/g,"\\\\'")+'\')">✕</button></div></div>').join('')}
-function renderTextHistory(){const el=document.getElementById('textHistory');document.getElementById('textCount').textContent=textHistory.length;if(!textHistory.length){el.innerHTML='<div class="empty"><div class="empty-icon">📝</div><div>暂无记录</div></div>';return}el.innerHTML=[...textHistory].reverse().map(t=>'<div class="text-item" onclick="copyText(\''+t.text.replace(/\\/g,'\\\\').replace(/'/g,"\\'")+'\')"><div class="text-item-content">'+esc(t.text)+'</div><div class="text-item-time">'+timeAgo(t.time)+'</div><span class="text-item-copy">📋</span></div>').join('')}
-function setupDragDrop(){const z=document.getElementById('dropZone'),b=document.body;let dragCounter=0;b.addEventListener('dragover',ev=>ev.preventDefault());b.addEventListener('dragenter',ev=>ev.preventDefault());z.addEventListener('dragenter',e=>{e.preventDefault();e.stopPropagation();dragCounter++;z.classList.add('drag-over')});z.addEventListener('dragover',e=>{e.preventDefault();e.stopPropagation()});z.addEventListener('dragleave',e=>{e.stopPropagation();dragCounter--;if(dragCounter<=0){dragCounter=0;z.classList.remove('drag-over')}});z.addEventListener('drop',e=>{e.preventDefault();e.stopPropagation();dragCounter=0;z.classList.remove('drag-over');handleFiles(e.dataTransfer.files)})}
-function connectWs(){const p=location.protocol==='https:'?'wss':'ws';const ws=new WebSocket(p+'://'+location.host+'/ws');ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.type==='file_added'){files.unshift(m.file);renderFiles()}else if(m.type==='file_removed'){files=files.filter(f=>f.name!==m.name);renderFiles()}else if(m.type==='files_cleared'){files=[];renderFiles()}else if(m.type==='text_added'){textHistory.push({text:m.text,time:m.time});renderTextHistory()}else if(m.type==='text_cleared'){textHistory=[];renderTextHistory()}};ws.onclose=()=>setTimeout(connectWs,2000);ws.onerror=()=>ws.close()}
-function copyText(t){if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(()=>toast('📋 已复制','success')).catch(()=>fallbackCopy(t))}else{fallbackCopy(t)}}function fallbackCopy(t){const a=document.createElement('textarea');a.value=t;a.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(a);a.focus();a.select();try{document.execCommand('copy');toast('📋 已复制','success')}catch(e){prompt('复制失败，请手动复制：',t)}document.body.removeChild(a)}
-function toast(m,t=''){const c=document.getElementById('toastContainer'),e=document.createElement('div');e.className='toast '+t;e.textContent=m;c.appendChild(e);setTimeout(()=>e.remove(),3000)}
-function timeAgo(d){const s=Math.floor((new Date()-new Date(d))/1000);if(s<60)return'刚刚';if(s<3600)return Math.floor(s/60)+' 分钟前';if(s<86400)return Math.floor(s/3600)+' 小时前';return new Date(d).toLocaleDateString('zh-CN')}
-function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-init()
-</script>
-</body>
-</html>`
-
 // ─── API 处理器 ─────────────────────────────────────────────────────
 
 // GET / → 返回内嵌 HTML 前端
@@ -487,6 +348,147 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		"ok":   true,
 		"name": filename,
 		"size": size,
+	})
+}
+
+// GET /api/upload/check → 检查已上传切片
+func handleUploadCheck(w http.ResponseWriter, r *http.Request) {
+	uploadID := filepath.Base(r.URL.Query().Get("upload_id"))
+	totalChunksStr := r.URL.Query().Get("total_chunks")
+	var totalChunks int
+	fmt.Sscanf(totalChunksStr, "%d", &totalChunks)
+
+	uploadedChunks := make([]int, 0)
+	for i := 0; i < totalChunks; i++ {
+		cp := filepath.Join(chunkDir, fmt.Sprintf("%s_%d.done", uploadID, i))
+		if _, err := os.Stat(cp); err == nil {
+			uploadedChunks = append(uploadedChunks, i)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"upload_id":       uploadID,
+		"total_chunks":    totalChunks,
+		"uploaded_chunks": uploadedChunks,
+	})
+}
+
+// POST /api/upload/chunk → 直写偏移量分片(0秒合并)
+func handleUploadChunk(w http.ResponseWriter, r *http.Request) {
+	uploadID := filepath.Base(r.URL.Query().Get("upload_id"))
+	var chunkIndex int
+	fmt.Sscanf(r.URL.Query().Get("chunk_index"), "%d", &chunkIndex)
+
+	chunkSize := 32 * 1024 * 1024
+	if cs := r.URL.Query().Get("chunk_size"); cs != "" {
+		fmt.Sscanf(cs, "%d", &chunkSize)
+	}
+
+	partPath := filepath.Join(chunkDir, fmt.Sprintf("part_%s", uploadID))
+	offset := int64(chunkIndex * chunkSize)
+
+	dst, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		http.Error(w, `{"error":"创建临时文件失败"}`, 500)
+		return
+	}
+	defer dst.Close()
+
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, `{"error":"读取分片数据失败"}`, 500)
+		return
+	}
+
+	if _, err := dst.WriteAt(data, offset); err != nil {
+		http.Error(w, `{"error":"写入分片数据失败"}`, 500)
+		return
+	}
+
+	doneFlag := filepath.Join(chunkDir, fmt.Sprintf("%s_%d.done", uploadID, chunkIndex))
+	os.WriteFile(doneFlag, []byte{}, 0644)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":          true,
+		"chunk_index": chunkIndex,
+	})
+}
+
+// POST /api/upload/merge → 0秒合并分片
+func handleUploadMerge(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		UploadID    string `json:"upload_id"`
+		Filename    string `json:"filename"`
+		TotalChunks int    `json:"total_chunks"`
+		TotalSize   int64  `json:"total_size"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, `{"error":"参数解析错误"}`, 400)
+		return
+	}
+
+	uploadID := filepath.Base(body.UploadID)
+	filename := filepath.Base(body.Filename)
+	partPath := filepath.Join(chunkDir, fmt.Sprintf("part_%s", uploadID))
+
+	if _, err := os.Stat(partPath); os.IsNotExist(err) {
+		http.Error(w, `{"error":"上传文件流丢失"}`, 400)
+		return
+	}
+
+	if body.TotalSize > 0 {
+		if f, err := os.OpenFile(partPath, os.O_RDWR, 0644); err == nil {
+			f.Truncate(body.TotalSize)
+			f.Close()
+		}
+	}
+
+	destPath := filepath.Join(uploadDir, filename)
+	if _, err := os.Stat(destPath); err == nil {
+		ext := filepath.Ext(filename)
+		stem := strings.TrimSuffix(filename, ext)
+		for i := 1; ; i++ {
+			newName := fmt.Sprintf("%s(%d)%s", stem, i, ext)
+			destPath = filepath.Join(uploadDir, newName)
+			if _, err := os.Stat(destPath); os.IsNotExist(err) {
+				filename = newName
+				break
+			}
+		}
+	}
+
+	if err := os.Rename(partPath, destPath); err != nil {
+		http.Error(w, `{"error":"合并重命名失败"}`, 500)
+		return
+	}
+
+	for i := 0; i < body.TotalChunks; i++ {
+		doneFlag := filepath.Join(chunkDir, fmt.Sprintf("%s_%d.done", uploadID, i))
+		os.Remove(doneFlag)
+	}
+
+	info, _ := os.Stat(destPath)
+	modified := info.ModTime().Format(time.RFC3339)
+
+	broadcastWS(map[string]interface{}{
+		"type": "file_added",
+		"file": FileInfo{
+			Name:     filename,
+			Size:     info.Size(),
+			SizeText: formatSize(info.Size()),
+			Icon:     fileIcon(filename),
+			IsImage:  isImage(filename),
+			Modified: modified,
+			URL:      "/download/" + filename,
+		},
+	})
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":   true,
+		"name": filename,
+		"size": info.Size(),
 	})
 }
 
@@ -735,6 +737,9 @@ func setupRoutes() http.Handler {
 	mux.HandleFunc("/api/qrcode", handleQRCode)
 	mux.HandleFunc("/api/llm", handleLLM)
 	mux.HandleFunc("/api/upload", handleUpload)
+	mux.HandleFunc("/api/upload/check", handleUploadCheck)
+	mux.HandleFunc("/api/upload/chunk", handleUploadChunk)
+	mux.HandleFunc("/api/upload/merge", handleUploadMerge)
 	mux.HandleFunc("/download/", handleDownload)
 	mux.HandleFunc("/api/thumbnail/", handleThumbnail)
 	mux.HandleFunc("/api/text/history", handleTextHistory)
@@ -780,9 +785,11 @@ func main() {
 	flag.Parse()
 
 	uploadDir = "uploads"
+	chunkDir = filepath.Join(uploadDir, "chunks")
 	historyFile = "history.json"
 
 	os.MkdirAll(uploadDir, 0755)
+	os.MkdirAll(chunkDir, 0755)
 
 	ip := getLocalIP()
 	addr := fmt.Sprintf(":%d", port)

@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>文件中转站</title>
+<style>
+:root{--bg:#f5f7fa;--surface:#fff;--surface2:#f8f9fb;--border:#e8eaed;--text:#1a1a2e;--text2:#6b7280;--text3:#9ca3af;--primary:#4f46e5;--primary-light:#eef2ff;--primary-hover:#4338ca;--success:#10b981;--danger:#ef4444;--shadow-sm:0 1px 3px rgba(0,0,0,.06);--shadow-md:0 4px 16px rgba(0,0,0,.08);--shadow-lg:0 8px 32px rgba(0,0,0,.1);--radius:16px;--radius-sm:10px}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);min-height:100vh;-webkit-font-smoothing:antialiased}
+.header{background:var(--surface);border-bottom:1px solid var(--border);padding:16px 24px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:100;backdrop-filter:blur(12px)}
+.header-left{display:flex;align-items:center;gap:12px}
+.header-icon{font-size:28px}
+.header-title{font-size:18px;font-weight:700}
+.header-sub{font-size:12px;color:var(--text2)}
+.header-right{display:flex;gap:8px;align-items:center}
+.main{max-width:960px;margin:0 auto;padding:24px 20px 80px;display:grid;gap:20px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-sm);overflow:hidden;transition:box-shadow .2s}
+.card:hover{box-shadow:var(--shadow-md)}
+.card-head{padding:16px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;background:var(--surface2)}
+.card-head h2{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px}
+.card-body{padding:20px}
+.drop-zone{border:2px dashed var(--border);border-radius:var(--radius-sm);padding:40px 20px;text-align:center;cursor:pointer;transition:all .2s;background:var(--surface2)}
+.drop-zone:hover,.drop-zone.drag-over{border-color:var(--primary);background:var(--primary-light)}
+.drop-zone-icon{font-size:48px;margin-bottom:12px;opacity:.7}
+.drop-zone-text{font-size:15px;color:var(--text2)}
+.drop-zone-hint{font-size:12px;color:var(--text3);margin-top:6px}
+.file-list{display:flex;flex-direction:column;gap:8px}
+.file-item{display:flex;align-items:center;gap:12px;padding:12px 16px;border:1px solid var(--border);border-radius:var(--radius-sm);transition:all .15s;background:var(--surface)}
+.file-item:hover{border-color:var(--primary);background:var(--primary-light)}
+.file-icon{font-size:28px;flex-shrink:0}
+.file-thumb{width:44px;height:44px;border-radius:8px;object-fit:cover;flex-shrink:0;border:1px solid var(--border)}
+.file-info{flex:1;min-width:0}
+.file-name{font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.file-meta{font-size:12px;color:var(--text3);margin-top:2px}
+.file-actions{display:flex;gap:6px;flex-shrink:0}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:8px 16px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font-size:13px;font-weight:500;cursor:pointer;transition:all .15s;text-decoration:none;white-space:nowrap}
+.btn:hover{background:var(--surface2);border-color:var(--primary);color:var(--primary)}
+.btn-sm{padding:5px 10px;font-size:12px}
+.btn-primary{background:var(--primary);color:#fff;border-color:var(--primary)}
+.btn-primary:hover{background:var(--primary-hover);border-color:var(--primary-hover);color:#fff}
+.btn-danger{color:var(--danger)}
+.btn-danger:hover{background:#fef2f2;border-color:var(--danger)}
+.btn-ghost{border:none;background:transparent;padding:6px 10px}
+.btn-ghost:hover{background:var(--surface2)}
+.text-input-area textarea{width:100%;border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;font-size:14px;font-family:inherit;resize:vertical;min-height:80px;outline:none;transition:border-color .2s;background:var(--surface2)}
+.text-input-area textarea:focus{border-color:var(--primary);background:#fff}
+.text-history{display:flex;flex-direction:column;gap:6px;max-height:400px;overflow-y:auto}
+.text-item{display:flex;align-items:flex-start;gap:10px;padding:10px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;transition:all .15s}
+.text-item:hover{border-color:var(--primary);background:var(--primary-light)}
+.text-item-content{flex:1;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-all;max-height:100px;overflow:hidden}
+.text-item-time{font-size:11px;color:var(--text3);white-space:nowrap;padding-top:2px}
+.text-item-copy{opacity:0;transition:opacity .15s;flex-shrink:0}
+.text-item:hover .text-item-copy{opacity:1}
+.modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.4);display:none;place-items:center;z-index:1000;backdrop-filter:blur(4px)}
+.modal-mask.open{display:grid}
+.modal-box{background:var(--surface);border-radius:var(--radius);padding:32px;text-align:center;box-shadow:var(--shadow-lg);max-width:340px;width:90%}
+.modal-box h3{font-size:18px;margin-bottom:8px}
+.modal-box p{font-size:13px;color:var(--text2);margin-bottom:20px}
+.modal-box img{border-radius:8px;margin-bottom:16px}
+.modal-box .url-text{font-size:14px;font-weight:600;color:var(--primary);background:var(--primary-light);padding:10px 16px;border-radius:8px;margin-bottom:16px;user-select:all;cursor:pointer}
+.progress-bar{height:3px;background:var(--border);border-radius:2px;overflow:hidden}
+.progress-bar-inner{height:100%;background:var(--primary);border-radius:2px;transition:width .3s;width:0}
+.progress-info{display:none;justify-content:space-between;align-items:center;font-size:12px;color:var(--primary);font-weight:600;padding:8px 24px;background:var(--primary-light);border-bottom:1px solid var(--border)}
+.toast-container{position:fixed;top:20px;right:20px;z-index:9999;display:flex;flex-direction:column;gap:8px}
+.toast{padding:12px 20px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);box-shadow:var(--shadow-md);font-size:13px;animation:toastIn .3s ease;display:flex;align-items:center;gap:8px}
+.toast.success{border-left:3px solid var(--success)}
+.toast.error{border-left:3px solid var(--danger)}
+@keyframes toastIn{from{opacity:0;transform:translateX(20px)}to{opacity:1;transform:translateX(0)}}
+.empty{text-align:center;padding:32px 20px;color:var(--text3);font-size:14px}
+.empty-icon{font-size:40px;margin-bottom:8px;opacity:.5}
+.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:20px;font-size:11px;font-weight:600;background:var(--primary-light);color:var(--primary)}
+@media(max-width:600px){.main{padding:16px 12px 80px}.card-body{padding:16px}.header{padding:12px 16px}.drop-zone{padding:28px 16px}.file-item{padding:10px 12px}}
+</style>
+</head>
+<body>
+<header class="header">
+  <div class="header-left">
+    <span class="header-icon">📁</span>
+    <div><div class="header-title">文件中转站</div><div class="header-sub" id="serverInfo">加载中...</div></div>
+  </div>
+  <div class="header-right">
+    <button class="btn btn-sm" onclick="showQrCode()">📱 二维码</button>
+    <button class="btn btn-sm btn-danger" onclick="clearAll()">🗑️ 清空</button>
+  </div>
+</header>
+<div class="progress-bar" id="uploadProgress" style="display:none"><div class="progress-bar-inner" id="progressBar"></div></div>
+<div class="progress-info" id="uploadInfo"><span id="uploadStatusText">准备上传...</span><span id="uploadSpeedText">⚡ 0 MB/s</span></div>
+<main class="main">
+  <div class="card"><div class="card-head"><h2>📤 上传文件</h2></div><div class="card-body">
+    <div class="drop-zone" id="dropZone" onclick="fileInput.click()">
+      <div class="drop-zone-icon">📎</div>
+      <div class="drop-zone-text">拖拽文件到这里，或点击选择</div>
+      <div class="drop-zone-hint">支持任意文件</div>
+    </div>
+    <input type="file" id="fileInput" multiple style="display:none" onchange="handleFiles(this.files)">
+    <div id="uploadQueueContainer" style="margin-top:16px;display:none">
+      <div style="font-size:13px;font-weight:600;margin-bottom:8px;color:var(--text2);display:flex;justify-content:space-between;align-items:center">
+        <span>传输任务队列</span>
+        <button class="btn btn-sm btn-ghost btn-danger" onclick="clearCompletedQueue()">清空已完成</button>
+      </div>
+      <div id="uploadQueueList" class="file-list"></div>
+    </div>
+  </div></div>
+  <div class="card"><div class="card-head"><h2>📂 文件列表 <span class="badge" id="fileCount">0</span></h2>
+    <button class="btn btn-sm btn-ghost" onclick="refreshFiles()">🔄 刷新</button></div>
+    <div class="card-body"><div id="fileList" class="file-list"><div class="empty"><div class="empty-icon">📭</div><div>暂无文件</div></div></div></div>
+  </div>
+  <div class="card"><div class="card-head"><h2>💬 文字中转</h2></div><div class="card-body">
+    <div class="text-input-area"><textarea id="textInput" placeholder="输入文字，回车或点击发送..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendText()}"></textarea></div>
+    <div style="display:flex;justify-content:flex-end;margin-top:8px"><button class="btn btn-primary" onclick="sendText()">发送</button></div>
+  </div></div>
+  <div class="card"><div class="card-head"><h2>📋 历史记录 <span class="badge" id="textCount">0</span></h2>
+    <button class="btn btn-sm btn-ghost btn-danger" onclick="clearText()">清空历史</button></div>
+    <div class="card-body"><div id="textHistory" class="text-history"><div class="empty"><div class="empty-icon">📝</div><div>暂无记录</div></div></div></div>
+  </div>
+</main>
+<div class="modal-mask" id="qrModal" onclick="if(event.target===this)closeQr()">
+  <div class="modal-box">
+    <h3>📱 手机扫码访问</h3><p>在同一局域网下扫描二维码</p>
+    <img id="qrImage" width="200" height="200" alt="QR">
+    <div class="url-text" id="qrUrl" onclick="copyText(this.textContent)"></div>
+    <button class="btn" onclick="closeQr()">关闭</button>
+  </div>
+</div>
+<div class="toast-container" id="toastContainer"></div>
+<script>
+let files=[],textHistory=[];
+async function init(){loadQueueStorage();await refreshFiles();connectWs();setupDragDrop()}
+async function refreshFiles(){try{const r=await fetch('/api/info');const d=await r.json();files=d.files||[];textHistory=d.textHistory||[];document.getElementById('serverInfo').textContent=`${d.ip} · ${d.fileCount} 个文件 · ${d.totalSize}`;renderFiles();renderTextHistory()}catch(e){console.error(e)}}
+
+let uploadQueue = [];
+let isQueueProcessing = false;
+let pendingResumeTaskId = null;
+
+function saveQueueStorage() {
+    try {
+        const clean = uploadQueue
+            .filter(t => t.status !== 'completed')
+            .map(t => ({
+                id: t.id,
+                name: t.name,
+                size: t.size,
+                sizeText: t.sizeText,
+                icon: t.icon,
+                status: t.status === 'uploading' || t.status === 'merging' ? 'paused' : t.status,
+                progress: t.progress,
+                loaded: t.loaded,
+                uploadId: t.uploadId,
+                errorMsg: t.errorMsg
+            }));
+        localStorage.setItem('ft_upload_queue_v2', JSON.stringify(clean));
+    } catch(e) {}
+}
+
+function loadQueueStorage() {
+    try {
+        const raw = localStorage.getItem('ft_upload_queue_v2');
+        if (!raw) return;
+        const saved = JSON.parse(raw);
+        if (Array.isArray(saved) && saved.length > 0) {
+            uploadQueue = saved.map(t => ({
+                ...t,
+                status: 'paused',
+                file: null,
+                activeXhrs: [],
+                timer: null,
+                speedText: '0 B/s',
+                lastLoaded: t.loaded || 0,
+                lastTime: 0
+            }));
+            renderUploadQueue();
+        }
+    } catch(e) {}
+}
+
+function getUploadId(file){
+    if(!file) return '';
+    const s=`${file.name}_${file.size}_${file.lastModified}`;
+    let h=0;for(let i=0;i<s.length;i++){h=((h<<5)-h)+s.charCodeAt(i);h|=0}
+    return 'up_'+Math.abs(h).toString(36)+'_'+file.size.toString(36);
+}
+
+function formatSize(bytes){
+    if(!bytes||bytes===0)return '0 B';
+    const k=1024;const sizes=['B','KB','MB','GB','TB'];
+    const i=Math.floor(Math.log(bytes)/Math.log(k));
+    return (bytes/Math.pow(k,i)).toFixed(i===0?0:1)+' '+sizes[i];
+}
+function fileIcon(name){
+    const ext=(name||'').split('.').pop().toLowerCase();
+    const map={pdf:'📄',doc:'📝',docx:'📝',xls:'📊',xlsx:'📊',ppt:'📽️',pptx:'📽️',zip:'📦',rar:'📦','7z':'📦',tar:'📦',gz:'📦',mp3:'🎵',wav:'🎵',mp4:'🎬',avi:'🎬',mkv:'🎬',mov:'🎬',jpg:'🖼️',jpeg:'🖼️',png:'🖼️',gif:'🖼️',webp:'🖼️',txt:'📃',md:'📃',json:'📃',py:'🐍',js:'⚡',ts:'⚡',html:'🌐',css:'🎨',exe:'⚙️',apk:'📱'};
+    return map[ext]||'📎';
+}
+function formatSpeed(bytesPerSec){
+    if(bytesPerSec<1024)return bytesPerSec.toFixed(1)+' B/s';
+    if(bytesPerSec<1024*1024)return (bytesPerSec/1024).toFixed(1)+' KB/s';
+    return (bytesPerSec/(1024*1024)).toFixed(1)+' MB/s';
+}
+
+async function handleFiles(fl) {
+    for (const f of fl) {
+        const uid = getUploadId(f);
+        let targetTask = null;
+        if (pendingResumeTaskId) {
+            targetTask = uploadQueue.find(t => t.id === pendingResumeTaskId);
+            pendingResumeTaskId = null;
+        }
+        if (!targetTask) {
+            targetTask = uploadQueue.find(t => (!t.file && (t.uploadId === uid || t.name === f.name)));
+        }
+
+        if (targetTask) {
+            targetTask.file = f;
+            targetTask.uploadId = uid;
+            targetTask.status = 'waiting';
+            toast(`⚡ 已唤醒断点文件: ${f.name}，正在无缝续传...`, 'success');
+        } else {
+            const taskId = 'task_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+            uploadQueue.push({
+                id: taskId,
+                file: f,
+                name: f.name,
+                size: f.size,
+                sizeText: formatSize(f.size),
+                icon: fileIcon(f.name),
+                status: 'waiting',
+                progress: 0,
+                speedText: '0 B/s',
+                loaded: 0,
+                uploadId: uid,
+                activeXhrs: [],
+                errorMsg: '',
+                timer: null,
+                lastLoaded: 0,
+                lastTime: 0
+            });
+        }
+    }
+    document.getElementById('fileInput').value = '';
+    saveQueueStorage();
+    renderUploadQueue();
+    processQueue();
+}
+
+function renderUploadQueue() {
+    const container = document.getElementById('uploadQueueList');
+    const queueCard = document.getElementById('uploadQueueContainer');
+    if (!container || !queueCard) return;
+    
+    if (uploadQueue.length === 0) {
+        queueCard.style.display = 'none';
+        return;
+    }
+    queueCard.style.display = 'block';
+
+    container.innerHTML = uploadQueue.map(task => {
+        let statusBadge = '';
+        let actions = '';
+        
+        if (task.status === 'uploading') {
+            statusBadge = `<span class="badge" id="task_badge_${task.id}" style="background:var(--primary-light);color:var(--primary)">⚡ ${task.progress}% (${task.speedText})</span>`;
+            actions = `<button class="btn btn-sm" onclick="pauseTask('${task.id}')">⏸️ 暂停</button>`;
+        } else if (task.status === 'paused') {
+            if (!task.file) {
+                statusBadge = `<span class="badge" id="task_badge_${task.id}" style="background:#fef3c7;color:#92400e">⚠️ 刷新中断 (${task.progress}%)</span>`;
+                actions = `<button class="btn btn-sm btn-primary" onclick="resumeTask('${task.id}')">📁 选择文件以续传</button>
+                           <button class="btn btn-sm btn-ghost btn-danger" onclick="cancelTask('${task.id}')">✕</button>`;
+            } else {
+                statusBadge = `<span class="badge" id="task_badge_${task.id}" style="background:#fef3c7;color:#d97706">⏸️ 已暂停 ${task.progress}%</span>`;
+                actions = `<button class="btn btn-sm btn-primary" onclick="resumeTask('${task.id}')">▶️ 继续</button>
+                           <button class="btn btn-sm" onclick="prioritizeTask('${task.id}')">⚡ 插队</button>
+                           <button class="btn btn-sm btn-ghost btn-danger" onclick="cancelTask('${task.id}')">✕</button>`;
+            }
+        } else if (task.status === 'waiting') {
+            statusBadge = `<span class="badge" id="task_badge_${task.id}" style="background:#f3f4f6;color:#6b7280">⏳ 排队中...</span>`;
+            actions = `<button class="btn btn-sm" onclick="prioritizeTask('${task.id}')">⚡ 插队</button>
+                       <button class="btn btn-sm btn-ghost btn-danger" onclick="cancelTask('${task.id}')">✕</button>`;
+        } else if (task.status === 'merging') {
+            statusBadge = `<span class="badge" id="task_badge_${task.id}" style="background:#e0e7ff;color:#3730a3">🔄 正在合并文件...</span>`;
+        } else if (task.status === 'completed') {
+            statusBadge = `<span class="badge" id="task_badge_${task.id}" style="background:#d1fae5;color:#059669">✅ 已完成</span>`;
+            actions = `<button class="btn btn-sm btn-ghost btn-danger" onclick="cancelTask('${task.id}')">✕</button>`;
+        } else if (task.status === 'error') {
+            statusBadge = `<span class="badge" id="task_badge_${task.id}" style="background:#fef2f2;color:#ef4444">❌ ${esc(task.errorMsg || '失败')}</span>`;
+            actions = `<button class="btn btn-sm btn-primary" onclick="resumeTask('${task.id}')">🔄 重试</button>
+                       <button class="btn btn-sm btn-ghost btn-danger" onclick="cancelTask('${task.id}')">✕</button>`;
+        }
+
+        return `
+        <div class="file-item" id="task_item_${task.id}" style="flex-direction:column;align-items:stretch;gap:8px;padding:10px 14px">
+            <div style="display:flex;align-items:center;gap:12px">
+                <span class="file-icon" style="font-size:22px">${task.icon}</span>
+                <div class="file-info">
+                    <div class="file-name" title="${esc(task.name)}">${esc(task.name)}</div>
+                    <div class="file-meta">${task.sizeText} · ${statusBadge}</div>
+                </div>
+                <div class="file-actions">${actions}</div>
+            </div>
+            <div class="progress-bar"><div class="progress-bar-inner" id="task_bar_${task.id}" style="width:${task.progress}%"></div></div>
+        </div>`;
+    }).join('');
+}
+
+function updateTaskDOM(task) {
+    const bar = document.getElementById('task_bar_' + task.id);
+    const badge = document.getElementById('task_badge_' + task.id);
+    if (bar) bar.style.width = task.progress + '%';
+    if (badge && task.status === 'uploading') {
+        badge.textContent = `⚡ ${task.progress}% (${task.speedText})`;
+    }
+}
+
+function clearCompletedQueue() {
+    uploadQueue = uploadQueue.filter(t => t.status !== 'completed');
+    renderUploadQueue();
+}
+
+async function processQueue() {
+    if (isQueueProcessing) return;
+    
+    const running = uploadQueue.find(t => t.status === 'uploading' || t.status === 'merging');
+    if (running) return;
+
+    const nextTask = uploadQueue.find(t => t.status === 'waiting' && t.file);
+    if (!nextTask) return;
+
+    isQueueProcessing = true;
+    await executeTask(nextTask);
+    isQueueProcessing = false;
+    
+    processQueue();
+}
+
+async function executeTask(task) {
+    task.status = 'uploading';
+    task.activeXhrs = [];
+    task.lastLoaded = task.loaded || 0;
+    task.lastTime = Date.now();
+    renderUploadQueue();
+
+    task.timer = setInterval(() => {
+        const now = Date.now();
+        const dt = (now - task.lastTime) / 1000;
+        if (dt > 0) {
+            const speed = (task.loaded - task.lastLoaded) / dt;
+            task.speedText = formatSpeed(speed);
+            task.lastLoaded = task.loaded;
+            task.lastTime = now;
+            updateTaskDOM(task);
+        }
+    }, 400);
+
+    const CHUNK_SIZE = 32 * 1024 * 1024;
+    const CONCURRENCY = 4;
+
+    try {
+        if (task.file.size <= CHUNK_SIZE) {
+            await executeSingleStream(task);
+        } else {
+            await executeChunkedConcurrent(task, CHUNK_SIZE, CONCURRENCY);
+        }
+        toast('✅ ' + task.name + ' 上传成功', 'success');
+        uploadQueue = uploadQueue.filter(t => t.id !== task.id);
+        saveQueueStorage();
+        await refreshFiles();
+    } catch (err) {
+        if (task.status !== 'paused') {
+            task.status = 'error';
+            task.errorMsg = err.message || '上传中断';
+            toast('❌ ' + task.name + ' ' + task.errorMsg, 'error');
+        }
+    } finally {
+        if (task.timer) { clearInterval(task.timer); task.timer = null; }
+        renderUploadQueue();
+    }
+}
+
+async function executeSingleStream(task) {
+    return new Promise((ok, no) => {
+        const xhr = new XMLHttpRequest();
+        task.activeXhrs.push(xhr);
+        xhr.upload.onprogress = e => {
+            if (e.lengthComputable && task.status === 'uploading') {
+                task.loaded = e.loaded;
+                task.progress = Math.round((e.loaded / e.total) * 100);
+                updateTaskDOM(task);
+            }
+        };
+        xhr.onload = () => {
+            if (xhr.status === 200) { ok(); }
+            else {
+                try { const res = JSON.parse(xhr.responseText); no(new Error(res.detail || res.error || '上传失败')); }
+                catch (err) { no(new Error('上传失败 (' + xhr.status + ')')); }
+            }
+        };
+        xhr.onerror = () => no(new Error('网络错误'));
+        xhr.onabort = () => no(new Error('手动暂停'));
+        xhr.open('POST', '/api/upload?filename=' + encodeURIComponent(task.file.name));
+        xhr.setRequestHeader('Content-Type', task.file.type || 'application/octet-stream');
+        xhr.send(task.file);
+    });
+}
+
+async function executeChunkedConcurrent(task, chunkSize, concurrency) {
+    const totalChunks = Math.ceil(task.file.size / chunkSize);
+    let loadedBytes = new Array(totalChunks).fill(0);
+    
+    let uploadedSet = new Set();
+    try {
+        const checkRes = await fetch(`/api/upload/check?upload_id=${encodeURIComponent(task.uploadId)}&filename=${encodeURIComponent(task.file.name)}&total_chunks=${totalChunks}`);
+        if (checkRes.ok) {
+            const checkData = await checkRes.json();
+            (checkData.uploaded_chunks || []).forEach(idx => {
+                uploadedSet.add(idx);
+                loadedBytes[idx] = Math.min(chunkSize, task.file.size - idx * chunkSize);
+            });
+            if (uploadedSet.size > 0) {
+                toast(`⚡ [${task.name}] 自动续传，跳过已上传的 ${uploadedSet.size}/${totalChunks} 分片`, 'success');
+            }
+        }
+    } catch (err) { console.warn('检查断点失败', err); }
+
+    const updateProgress = () => {
+        task.loaded = loadedBytes.reduce((a, b) => a + b, 0);
+        task.progress = Math.min(100, Math.round((task.loaded / task.file.size) * 100));
+        updateTaskDOM(task);
+    };
+    updateProgress();
+
+    const chunks = [];
+    for (let i = 0; i < totalChunks; i++) {
+        if (!uploadedSet.has(i)) {
+            chunks.push({
+                index: i,
+                blob: task.file.slice(i * chunkSize, Math.min(task.file.size, (i + 1) * chunkSize))
+            });
+        }
+    }
+
+    if (chunks.length > 0) {
+        let current = 0;
+        const worker = async () => {
+            while (current < chunks.length && task.status === 'uploading') {
+                const item = chunks[current++];
+                await new Promise((ok, no) => {
+                    const xhr = new XMLHttpRequest();
+                    task.activeXhrs.push(xhr);
+                    xhr.upload.onprogress = e => {
+                        if (e.lengthComputable && task.status === 'uploading') {
+                            loadedBytes[item.index] = e.loaded;
+                            updateProgress();
+                        }
+                    };
+                    xhr.onload = () => {
+                        if (xhr.status === 200) {
+                            loadedBytes[item.index] = item.blob.size;
+                            updateProgress();
+                            ok();
+                        } else { no(new Error(`分片 ${item.index + 1} 上传失败`)); }
+                    };
+                    xhr.onerror = () => no(new Error(`分片 ${item.index + 1} 网络错误`));
+                    xhr.onabort = () => no(new Error('手动暂停'));
+                    xhr.open('POST', `/api/upload/chunk?upload_id=${encodeURIComponent(task.uploadId)}&chunk_index=${item.index}`);
+                    xhr.send(item.blob);
+                });
+            }
+        };
+
+        const workers = [];
+        for (let i = 0; i < Math.min(concurrency, chunks.length); i++) {
+            workers.push(worker());
+        }
+        await Promise.all(workers);
+    }
+
+    if (task.status !== 'uploading') {
+        throw new Error('上传已暂停');
+    }
+
+    task.status = 'merging';
+    renderUploadQueue();
+
+    const mergeRes = await fetch('/api/upload/merge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_id: task.uploadId, filename: task.file.name, total_chunks: totalChunks, total_size: task.file.size })
+    });
+
+    if (!mergeRes.ok) {
+        const res = await mergeRes.json().catch(() => ({}));
+        throw new Error(res.detail || '分片合并失败');
+    }
+}
+
+function pauseTask(taskId) {
+    const task = uploadQueue.find(t => t.id === taskId);
+    if (!task) return;
+    task.status = 'paused';
+    if (task.timer) { clearInterval(task.timer); task.timer = null; }
+    if (task.activeXhrs && task.activeXhrs.length > 0) {
+        task.activeXhrs.forEach(x => { try { x.abort(); } catch(e){} });
+        task.activeXhrs = [];
+    }
+    renderUploadQueue();
+    isQueueProcessing = false;
+    setTimeout(processQueue, 50);
+}
+
+function resumeTask(taskId) {
+    const task = uploadQueue.find(t => t.id === taskId);
+    if (!task) return;
+    if (!task.file) {
+        pendingResumeTaskId = taskId;
+        toast(`📁 请在窗口中选择 [${task.name}] 恢复续传`, 'success');
+        document.getElementById('fileInput').click();
+        return;
+    }
+    task.status = 'waiting';
+    saveQueueStorage();
+    renderUploadQueue();
+    processQueue();
+}
+
+function prioritizeTask(taskId) {
+    const taskIdx = uploadQueue.findIndex(t => t.id === taskId);
+    if (taskIdx === -1) return;
+
+    const task = uploadQueue[taskIdx];
+    uploadQueue.splice(taskIdx, 1);
+    uploadQueue.unshift(task);
+
+    const runningTask = uploadQueue.find(t => t.id !== taskId && (t.status === 'uploading' || t.status === 'merging'));
+    if (runningTask) {
+        runningTask.status = 'paused';
+        if (runningTask.timer) { clearInterval(runningTask.timer); runningTask.timer = null; }
+        if (runningTask.activeXhrs && runningTask.activeXhrs.length > 0) {
+            runningTask.activeXhrs.forEach(x => { try { x.abort(); } catch(e){} });
+            runningTask.activeXhrs = [];
+        }
+    }
+
+    task.status = 'waiting';
+    isQueueProcessing = false;
+    saveQueueStorage();
+    renderUploadQueue();
+    toast(`⚡ 已插队: ${task.name}，优先上传！`, 'success');
+    processQueue();
+}
+
+function cancelTask(taskId) {
+    const task = uploadQueue.find(t => t.id === taskId);
+    if (task) {
+        if (task.status === 'uploading' || task.status === 'merging') {
+            task.status = 'paused';
+            if (task.activeXhrs) {
+                task.activeXhrs.forEach(x => { try { x.abort(); } catch(e){} });
+            }
+            if (task.timer) { clearInterval(task.timer); task.timer = null; }
+        }
+    }
+    uploadQueue = uploadQueue.filter(t => t.id !== taskId);
+    saveQueueStorage();
+    renderUploadQueue();
+    isQueueProcessing = false;
+    processQueue();
+}
+async function deleteFile(n){await fetch('/api/file/'+encodeURIComponent(n),{method:'DELETE'});toast('🗑️ 已删除 '+n);await refreshFiles()}
+async function clearAll(){if(!confirm('确认清空所有文件和文字历史？'))return;await fetch('/api/files',{method:'DELETE'});await fetch('/api/text',{method:'DELETE'});toast('🗑️ 已清空');await refreshFiles()}
+async function sendText(){const el=document.getElementById('textInput');const t=el.value.trim();if(!t)return;const f=new FormData();f.append('text',t);await fetch('/api/text',{method:'POST',body:f});el.value='';toast('✅ 文字已发送','success');await refreshFiles()}
+async function clearText(){await fetch('/api/text',{method:'DELETE'});toast('🗑️ 历史已清空');await refreshFiles()}
+async function showQrCode(){const r=await fetch('/api/qrcode');const d=await r.json();document.getElementById('qrImage').src=d.dataUrl;document.getElementById('qrUrl').textContent=d.url;document.getElementById('qrModal').classList.add('open')}
+function closeQr(){document.getElementById('qrModal').classList.remove('open')}
+function renderFiles(){const el=document.getElementById('fileList');document.getElementById('fileCount').textContent=files.length;if(!files.length){el.innerHTML='<div class="empty"><div class="empty-icon">📭</div><div>暂无文件</div></div>';return}el.innerHTML=files.map(f=>`<div class="file-item">${f.isImage?`<img class="file-thumb" src="/api/thumbnail/${encodeURIComponent(f.name)}" alt="" onerror="this.outerHTML='<span class=file-icon>${f.icon}</span>'">`:`<span class="file-icon">${f.icon}</span>`}<div class="file-info"><div class="file-name" title="${f.name}">${f.name}</div><div class="file-meta">${f.sizeText} · ${timeAgo(f.modified)}</div></div><div class="file-actions"><a class="btn btn-sm" href="${f.url}" download>⬇️ 下载</a><button class="btn btn-sm btn-ghost btn-danger" onclick="deleteFile('${f.name.replace(/'/g,"\\'")}')">✕</button></div></div>`).join('')}
+function renderTextHistory(){const el=document.getElementById('textHistory');document.getElementById('textCount').textContent=textHistory.length;if(!textHistory.length){el.innerHTML='<div class="empty"><div class="empty-icon">📝</div><div>暂无记录</div></div>';return}el.innerHTML=[...textHistory].reverse().map(t=>`<div class="text-item" onclick="copyText(\`${t.text.replace(/`/g,'\\`').replace(/\\/g,'\\\\')}\`)"><div class="text-item-content">${esc(t.text)}</div><div class="text-item-time">${timeAgo(t.time)}</div><span class="text-item-copy">📋</span></div>`).join('')}
+function setupDragDrop(){const z=document.getElementById('dropZone'),b=document.body;let dragCounter=0;b.addEventListener('dragover',ev=>ev.preventDefault());b.addEventListener('dragenter',ev=>ev.preventDefault());z.addEventListener('dragenter',e=>{e.preventDefault();e.stopPropagation();dragCounter++;z.classList.add('drag-over')});z.addEventListener('dragover',e=>{e.preventDefault();e.stopPropagation()});z.addEventListener('dragleave',e=>{e.stopPropagation();dragCounter--;if(dragCounter<=0){dragCounter=0;z.classList.remove('drag-over')}});z.addEventListener('drop',e=>{e.preventDefault();e.stopPropagation();dragCounter=0;z.classList.remove('drag-over');handleFiles(e.dataTransfer.files)})}
+function connectWs(){const p=location.protocol==='https:'?'wss':'ws';const ws=new WebSocket(`${p}://${location.host}/ws`);ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.type==='file_added'){files.unshift(m.file);renderFiles()}else if(m.type==='file_removed'){files=files.filter(f=>f.name!==m.name);renderFiles()}else if(m.type==='files_cleared'){files=[];renderFiles()}else if(m.type==='text_added'){textHistory.push({text:m.text,time:m.time});renderTextHistory()}else if(m.type==='text_cleared'){textHistory=[];renderTextHistory()}};ws.onclose=()=>setTimeout(connectWs,2000);ws.onerror=()=>ws.close()}
+function copyText(t){if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(()=>toast('📋 已复制','success')).catch(()=>fallbackCopy(t))}else{fallbackCopy(t)}}function fallbackCopy(t){const a=document.createElement('textarea');a.value=t;a.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(a);a.focus();a.select();try{document.execCommand('copy');toast('📋 已复制','success')}catch(e){prompt('复制失败，请手动复制：',t)}document.body.removeChild(a)}
+function toast(m,t=''){const c=document.getElementById('toastContainer'),e=document.createElement('div');e.className='toast '+t;e.textContent=m;c.appendChild(e);setTimeout(()=>e.remove(),3000)}
+function timeAgo(d){const s=Math.floor((new Date()-new Date(d))/1000);if(s<60)return'刚刚';if(s<3600)return Math.floor(s/60)+' 分钟前';if(s<86400)return Math.floor(s/3600)+' 小时前';return new Date(d).toLocaleDateString('zh-CN')}
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+init()
+</script>
+</body>
+</html>

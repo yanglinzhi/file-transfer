@@ -18,6 +18,11 @@ rust/target/
 
 # Go
 go/file-transfer
+go/file-transfer-go
+
+# Chunks & Temp
+**/chunks/
+python/ctl
 
 # IDE
 .vscode/
