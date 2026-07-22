@@ -23,7 +23,6 @@ import (
 // ─── 配置 ──────────────────────────────────────────────────────────
 const (
 	VERSION           = "1.0.0"
-	MAX_FILE_SIZE     = 10 * 1024 * 1024 * 1024 // 10GB
 	MAX_HISTORY       = 50
 	FILE_EXPIRE_HOURS = 24
 )
@@ -277,7 +276,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","Ping
     <div class="drop-zone" id="dropZone" onclick="fileInput.click()">
       <div class="drop-zone-icon">📎</div>
       <div class="drop-zone-text">拖拽文件到这里，或点击选择</div>
-      <div class="drop-zone-hint">支持任意文件，最大 10GB</div>
+      <div class="drop-zone-hint">支持任意文件</div>
     </div>
     <input type="file" id="fileInput" multiple style="display:none" onchange="handleFiles(this.files)">
   </div></div>
@@ -420,13 +419,12 @@ ws://%s:%d/ws
 `, b, b, b, b, b, b, b, b, b, b, b, b, b, ip, port)
 }
 
-// POST /api/upload → multipart 文件上传（最大10GB）
+// POST /api/upload → multipart 文件上传
 func handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, `{"error":"Method not allowed"}`, 405)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MAX_FILE_SIZE+1<<20)
 	if err := r.ParseMultipartForm(4 << 20); err != nil {
 		http.Error(w, `{"error":"解析表单失败"}`, 400)
 		return
@@ -461,8 +459,8 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer dst.Close()
 
-	size, err := io.Copy(dst, io.LimitReader(file, MAX_FILE_SIZE+1))
-	if err != nil || size > MAX_FILE_SIZE {
+	size, err := io.Copy(dst, file)
+	if err != nil {
 		os.Remove(destPath)
 		http.Error(w, `{"error":"文件太大"}`, 413)
 		return

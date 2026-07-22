@@ -10,7 +10,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 
 // ─── 配置 ──────────────────────────────────────────────────────────
-const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024 * 1024; // 10GB
 const MAX_HISTORY: usize = 50;
 const FILE_EXPIRE_HOURS: u64 = 24;
 const DEFAULT_PORT: u16 = 9800;
@@ -442,13 +441,6 @@ async fn upload_file(
         while let Some(chunk) = field.next().await {
             let data = chunk?;
             size += data.len() as u64;
-            if size > MAX_FILE_SIZE {
-                drop(file);
-                let _ = tokio_fs::remove_file(&dest_path).await;
-                return Ok(
-                    HttpResponse::PayloadTooLarge().json(serde_json::json!({"error": "文件太大"}))
-                );
-            }
             file.write_all(&data).await?;
         }
 
@@ -779,7 +771,7 @@ async fn main() -> std::io::Result<()> {
     HttpServer::new(move || {
         App::new()
             .app_data(state.clone())
-            .app_data(web::PayloadConfig::default().limit(MAX_FILE_SIZE as usize))
+            .app_data(web::PayloadConfig::default().limit(usize::MAX))
             .route("/", web::get().to(index))
             .route("/api/info", web::get().to(server_info))
             .route("/api/status", web::get().to(health_check))

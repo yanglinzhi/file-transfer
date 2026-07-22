@@ -19,7 +19,6 @@ const { URL } = require('url');
 const BASE_DIR = __dirname;
 const UPLOAD_DIR = path.join(BASE_DIR, 'uploads');
 const HISTORY_FILE = path.join(BASE_DIR, 'history.json');
-const MAX_FILE_SIZE = 10 * 1024 * 1024 * 1024; // 10GB
 const MAX_HISTORY = 50;
 const FILE_EXPIRE_HOURS = 24;
 
@@ -169,8 +168,7 @@ const storage = multer.diskStorage({
   }
 });
 const upload = multer({
-  storage,
-  limits: { fileSize: MAX_FILE_SIZE }
+  storage
 });
 
 // ─── 内嵌前端 HTML ────────────────────────────────────────────────
