@@ -23,7 +23,7 @@ import base64
 BASE_DIR = Path(__file__).parent
 UPLOAD_DIR = BASE_DIR / "uploads"
 HISTORY_FILE = BASE_DIR / "history.json"
-MAX_FILE_SIZE = 10 * 1024 * 1024 * 1024  # 10GB
+MAX_FILE_SIZE = None  # 不限制文件大小
 MAX_HISTORY = 50
 FILE_EXPIRE_HOURS = 24
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -186,7 +186,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","Ping
     <div class="drop-zone" id="dropZone" onclick="fileInput.click()">
       <div class="drop-zone-icon">📎</div>
       <div class="drop-zone-text">拖拽文件到这里，或点击选择</div>
-      <div class="drop-zone-hint">支持任意文件，最大 10GB</div>
+      <div class="drop-zone-hint">支持任意文件</div>
     </div>
     <input type="file" id="fileInput" multiple style="display:none" onchange="handleFiles(this.files)">
   </div></div>
@@ -305,7 +305,7 @@ async def upload_file(file: UploadFile = File(...)):
     with open(dest, "wb") as f:
         while chunk := await file.read(1024*1024):
             size += len(chunk)
-            if size > MAX_FILE_SIZE: dest.unlink(); raise HTTPException(413, "文件太大")
+            if MAX_FILE_SIZE and size > MAX_FILE_SIZE: dest.unlink(); raise HTTPException(413, "文件太大")
             f.write(chunk)
     await broadcast_ws({"type":"file_added","file":{"name":dest.name,"size":size,"sizeText":format_size(size),"icon":file_icon(dest.name),"isImage":is_image(dest.name),"modified":datetime.now().isoformat(),"url":f"/download/{dest.name}"}})
     return {"ok":True,"name":dest.name,"size":size}
