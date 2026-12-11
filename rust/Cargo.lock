@@ -773,6 +773,7 @@ dependencies = [
  "base64",
  "chrono",
  "env_logger",
+ "flate2",
  "futures-util",
  "local-ip-address",
  "log",

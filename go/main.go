@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -26,14 +28,17 @@ var htmlContent string
 
 // ─── 配置 ──────────────────────────────────────────────────────────
 const (
-	VERSION           = "1.0.0"
-	MAX_HISTORY       = 50
-	FILE_EXPIRE_HOURS = 24
+	VERSION                     = "1.0.0"
+	MAX_HISTORY                 = 50
+	FILE_EXPIRE_HOURS           = 24
+	MAX_PREVIEW_BYTES           = 2 * 1024 * 1024
+	MAX_ZIP_ENTRY_PREVIEW_BYTES = 10 * 1024 * 1024
 )
 
 var (
 	uploadDir   string
 	historyFile string
+	lockedFile  string
 	chunkDir    string
 	port        int
 )
@@ -47,13 +52,15 @@ var (
 
 // ─── 数据结构 ──────────────────────────────────────────────────────
 type FileInfo struct {
-	Name     string `json:"name"`
-	Size     int64  `json:"size"`
-	SizeText string `json:"sizeText"`
-	Icon     string `json:"icon"`
-	IsImage  bool   `json:"isImage"`
-	Modified string `json:"modified"`
-	URL      string `json:"url"`
+	Name        string `json:"name"`
+	Size        int64  `json:"size"`
+	SizeText    string `json:"sizeText"`
+	Icon        string `json:"icon"`
+	IsImage     bool   `json:"isImage"`
+	PreviewType string `json:"previewType"`
+	Locked      bool   `json:"locked"`
+	Modified    string `json:"modified"`
+	URL         string `json:"url"`
 }
 
 type TextEntry struct {
@@ -107,16 +114,62 @@ func formatSize(size int64) string {
 	return fmt.Sprintf("%.1f PB", f)
 }
 
+func loadLockedFiles() map[string]bool {
+	res := make(map[string]bool)
+	data, err := os.ReadFile(lockedFile)
+	if err != nil {
+		return res
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err == nil {
+		for _, name := range list {
+			res[name] = true
+		}
+	}
+	return res
+}
+
+func saveLockedFiles(locked map[string]bool) {
+	list := make([]string, 0, len(locked))
+	for k, v := range locked {
+		if v {
+			list = append(list, k)
+		}
+	}
+	sort.Strings(list)
+	if data, err := json.MarshalIndent(list, "", "  "); err == nil {
+		_ = os.WriteFile(lockedFile, data, 0644)
+	}
+}
+
+func getSafeFilePath(filename string) (string, string, bool) {
+	safeName := strings.TrimSpace(filepath.Base(filename))
+	if safeName == "" || safeName == "." || safeName == ".." {
+		return "", "", false
+	}
+	absDir, err := filepath.Abs(uploadDir)
+	if err != nil {
+		return "", "", false
+	}
+	target := filepath.Join(absDir, safeName)
+	if !strings.HasPrefix(target, absDir+string(filepath.Separator)) {
+		return "", "", false
+	}
+	return safeName, target, true
+}
+
 func fileIcon(name string) string {
 	ext := strings.ToLower(filepath.Ext(name))
 	icons := map[string]string{
-		".pdf": "📄", ".doc": "📝", ".docx": "📝", ".xls": "📊", ".xlsx": "📊",
+		".pdf": "📄", ".doc": "📝", ".docx": "📝", ".xls": "📊", ".xlsx": "📊", ".csv": "📊",
 		".ppt": "📽️", ".pptx": "📽️", ".zip": "📦", ".rar": "📦", ".7z": "📦",
-		".tar": "📦", ".gz": "📦", ".mp3": "🎵", ".wav": "🎵", ".mp4": "🎬",
-		".avi": "🎬", ".mkv": "🎬", "mov": "🎬", ".jpg": "🖼️", ".jpeg": "🖼️",
-		".png": "🖼️", ".gif": "🖼️", ".webp": "🖼️", ".txt": "📃", ".md": "📃",
-		".json": "📃", ".py": "🐍", ".js": "⚡", ".ts": "⚡", ".html": "🌐",
-		".css": "🎨", ".exe": "⚙️", ".apk": "📱",
+		".tar": "📦", ".gz": "📦",
+		".mp3": "🎵", ".wav": "🎵", ".ogg": "🎵", ".flac": "🎵", ".aac": "🎵", ".m4a": "🎵", ".opus": "🎵", ".wma": "🎵",
+		".mp4": "🎬", ".avi": "🎬", ".mkv": "🎬", ".mov": "🎬", ".webm": "🎬", ".m4v": "🎬", ".ogv": "🎬",
+		".jpg": "🖼️", ".jpeg": "🖼️", ".png": "🖼️", ".gif": "🖼️", ".webp": "🖼️", ".bmp": "🖼️", ".svg": "🖼️", ".ico": "🖼️",
+		".txt": "📃", ".md": "📝", ".markdown": "📝", ".json": "📃", ".yaml": "📃", ".yml": "📃", ".xml": "📃", ".log": "📃",
+		".py": "🐍", ".js": "⚡", ".ts": "⚡", ".jsx": "⚡", ".tsx": "⚡", ".html": "🌐", ".htm": "🌐",
+		".css": "🎨", ".scss": "🎨", ".rs": "🦀", ".go": "🐹", ".sql": "🗄️", ".sh": "🐚", ".exe": "⚙️", ".apk": "📱",
 	}
 	if icon, ok := icons[ext]; ok {
 		return icon
@@ -127,17 +180,45 @@ func fileIcon(name string) string {
 func isImage(name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	switch ext {
-	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp":
+	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".ico":
 		return true
 	}
 	return false
 }
 
+func getPreviewType(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".ico":
+		return "image"
+	case ".mp4", ".webm", ".ogv", ".mov", ".m4v", ".mkv", ".avi":
+		return "video"
+	case ".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".opus", ".wma":
+		return "audio"
+	case ".md", ".markdown":
+		return "markdown"
+	case ".pdf":
+		return "pdf"
+	case ".zip":
+		return "zip"
+	case ".json":
+		return "json"
+	case ".csv":
+		return "csv"
+	case ".txt", ".log", ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css", ".scss",
+		".xml", ".yaml", ".yml", ".sh", ".bash", ".ini", ".conf", ".cfg", ".toml", ".sql",
+		".rs", ".go", ".java", ".c", ".cpp", ".h", ".hpp", ".env", ".gitignore", ".properties":
+		return "text"
+	}
+	return ""
+}
+
 func cleanupExpired() {
 	now := time.Now()
+	locked := loadLockedFiles()
 	entries, _ := os.ReadDir(uploadDir)
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || locked[entry.Name()] {
 			continue
 		}
 		info, err := entry.Info()
@@ -164,6 +245,7 @@ func broadcastWS(msg map[string]interface{}) {
 
 func getFiles() []FileInfo {
 	entries, _ := os.ReadDir(uploadDir)
+	locked := loadLockedFiles()
 	var files []FileInfo
 	for _, entry := range entries {
 		if entry.IsDir() || strings.HasPrefix(entry.Name(), "part_") || entry.Name() == "chunks" {
@@ -174,13 +256,15 @@ func getFiles() []FileInfo {
 			continue
 		}
 		files = append(files, FileInfo{
-			Name:     entry.Name(),
-			Size:     info.Size(),
-			SizeText: formatSize(info.Size()),
-			Icon:     fileIcon(entry.Name()),
-			IsImage:  isImage(entry.Name()),
-			Modified: info.ModTime().Format(time.RFC3339),
-			URL:      "/download/" + entry.Name(),
+			Name:        entry.Name(),
+			Size:        info.Size(),
+			SizeText:    formatSize(info.Size()),
+			Icon:        fileIcon(entry.Name()),
+			IsImage:     isImage(entry.Name()),
+			PreviewType: getPreviewType(entry.Name()),
+			Locked:      locked[entry.Name()],
+			Modified:    info.ModTime().Format(time.RFC3339),
+			URL:         "/download/" + entry.Name(),
 		})
 	}
 	sort.Slice(files, func(i, j int) bool {
@@ -260,10 +344,15 @@ Base: %s | Health: %s/api/status
 
 ## 文件
 curl -X POST %s/api/upload -F "file=@x.txt"     # 上传
-curl %s/api/info                                    # 列出文件
+curl %s/api/info                                    # 列出文件 (含 locked/previewType)
 curl -O %s/download/filename                        # 下载
-curl -X DELETE %s/api/file/filename                 # 删除
-curl -X DELETE %s/api/files                         # 清空
+curl %s/api/preview/raw/filename                    # 在线预览原始流(支持Range)
+curl %s/api/preview/text/filename                   # 在线预览文本/MD/JSON/CSV
+curl %s/api/preview/zip/filename                    # 查看ZIP压缩包目录
+curl "%s/api/preview/zip/filename/entry?path=a.txt" # 预览ZIP内单个文件
+curl -X POST %s/api/file/filename/lock -H "Content-Type: application/json" -d '{"locked":true}'  # 锁定/解锁文件(防自动/误删)
+curl -X DELETE %s/api/file/filename                 # 删除(已锁定返回403)
+curl -X DELETE %s/api/files                         # 清空未锁定文件(保留锁定文件)
 
 ## 文字
 curl -X POST %s/api/text/json -H "Content-Type: application/json" -d '{"text":"hello"}'  # 发文字(AI推荐)
@@ -277,7 +366,7 @@ curl %s/api/qrcode                                  # 二维码
 
 ## WebSocket
 ws://%s:%d/ws
-`, b, b, b, b, b, b, b, b, b, b, b, b, b, ip, port)
+`, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, ip, port)
 }
 
 // POST /api/upload → multipart 文件上传
@@ -333,13 +422,15 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	broadcastWS(map[string]interface{}{
 		"type": "file_added",
 		"file": FileInfo{
-			Name:     filename,
-			Size:     size,
-			SizeText: formatSize(size),
-			Icon:     fileIcon(filename),
-			IsImage:  isImage(filename),
-			Modified: modified,
-			URL:      "/download/" + filename,
+			Name:        filename,
+			Size:        size,
+			SizeText:    formatSize(size),
+			Icon:        fileIcon(filename),
+			IsImage:     isImage(filename),
+			PreviewType: getPreviewType(filename),
+			Locked:      false,
+			Modified:    modified,
+			URL:         "/download/" + filename,
 		},
 	})
 
@@ -474,13 +565,15 @@ func handleUploadMerge(w http.ResponseWriter, r *http.Request) {
 	broadcastWS(map[string]interface{}{
 		"type": "file_added",
 		"file": FileInfo{
-			Name:     filename,
-			Size:     info.Size(),
-			SizeText: formatSize(info.Size()),
-			Icon:     fileIcon(filename),
-			IsImage:  isImage(filename),
-			Modified: modified,
-			URL:      "/download/" + filename,
+			Name:        filename,
+			Size:        info.Size(),
+			SizeText:    formatSize(info.Size()),
+			Icon:        fileIcon(filename),
+			IsImage:     isImage(filename),
+			PreviewType: getPreviewType(filename),
+			Locked:      false,
+			Modified:    modified,
+			URL:         "/download/" + filename,
 		},
 	})
 
@@ -530,49 +623,306 @@ func handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, fp)
 }
 
-// DELETE /api/file/{filename} → 删除指定文件
-func handleDeleteFile(w http.ResponseWriter, r *http.Request) {
-	filename := strings.TrimPrefix(r.URL.Path, "/api/file/")
-	if filename == "" {
-		http.Error(w, `{"error":"缺少文件名"}`, 400)
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"detail": msg, "error": msg})
+}
+
+// GET /api/preview/raw/{filename} → 在线预览原始文件流 (支持 Range)
+func handlePreviewRaw(w http.ResponseWriter, r *http.Request) {
+	rawName := strings.TrimPrefix(r.URL.Path, "/api/preview/raw/")
+	safeName, fp, ok := getSafeFilePath(rawName)
+	if !ok {
+		writeJSONError(w, 400, "非法文件名")
 		return
 	}
-	filename = filepath.Base(filename)
-	fp := filepath.Join(uploadDir, filename)
-	exists := false
-	if _, err := os.Stat(fp); err == nil {
-		os.Remove(fp)
-		exists = true
+	if _, err := os.Stat(fp); os.IsNotExist(err) {
+		writeJSONError(w, 404, "文件不存在")
+		return
 	}
-	broadcastWS(map[string]interface{}{
-		"type": "file_removed",
-		"name": filename,
-	})
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	ext := strings.ToLower(filepath.Ext(safeName))
+	if ext == ".html" || ext == ".htm" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	http.ServeFile(w, r, fp)
+}
+
+// GET /api/preview/text/{filename} → 在线预览文本/MD/JSON/CSV
+func handlePreviewText(w http.ResponseWriter, r *http.Request) {
+	rawName := strings.TrimPrefix(r.URL.Path, "/api/preview/text/")
+	safeName, fp, ok := getSafeFilePath(rawName)
+	if !ok {
+		writeJSONError(w, 400, "非法文件名")
+		return
+	}
+	info, err := os.Stat(fp)
+	if err != nil {
+		writeJSONError(w, 404, "文件不存在")
+		return
+	}
+	f, err := os.Open(fp)
+	if err != nil {
+		writeJSONError(w, 500, "读取文件失败")
+		return
+	}
+	defer f.Close()
+	buf := make([]byte, MAX_PREVIEW_BYTES)
+	n, _ := io.ReadFull(f, buf)
+	pt := getPreviewType(safeName)
+	if pt == "" {
+		pt = "text"
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"ok":      true,
-		"deleted": filename,
-		"existed": exists,
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"name":        safeName,
+		"size":        info.Size(),
+		"truncated":   info.Size() > MAX_PREVIEW_BYTES,
+		"previewType": pt,
+		"content":     string(buf[:n]),
 	})
 }
 
-// DELETE /api/files → 清空所有文件
+// GET /api/preview/zip/{filename} 和 /api/preview/zip/{filename}/entry
+func handlePreviewZip(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/preview/zip/")
+	if strings.HasSuffix(rest, "/entry") {
+		rawName := strings.TrimSuffix(rest, "/entry")
+		handlePreviewZipEntry(w, r, rawName)
+		return
+	}
+	safeName, fp, ok := getSafeFilePath(rest)
+	if !ok {
+		writeJSONError(w, 400, "非法文件名")
+		return
+	}
+	if _, err := os.Stat(fp); os.IsNotExist(err) {
+		writeJSONError(w, 404, "文件不存在")
+		return
+	}
+	zr, err := zip.OpenReader(fp)
+	if err != nil {
+		writeJSONError(w, 400, "读取 ZIP 失败: "+err.Error())
+		return
+	}
+	defer zr.Close()
+
+	entries := make([]map[string]interface{}, 0)
+	var totalFiles, totalDirs int
+	var totalSize, totalCompress uint64
+	const maxEntries = 2000
+	for idx, f := range zr.File {
+		isDir := f.FileInfo().IsDir() || strings.HasSuffix(f.Name, "/")
+		if isDir {
+			totalDirs++
+		} else {
+			totalFiles++
+			totalSize += f.UncompressedSize64
+			totalCompress += f.CompressedSize64
+		}
+		if idx < maxEntries {
+			pt := ""
+			if !isDir {
+				pt = getPreviewType(f.Name)
+			}
+			var ptVal interface{} = nil
+			if pt != "" {
+				ptVal = pt
+			}
+			entries = append(entries, map[string]interface{}{
+				"name":         f.Name,
+				"rawName":      f.Name,
+				"isDir":        isDir,
+				"size":         f.UncompressedSize64,
+				"sizeText":     formatSize(int64(f.UncompressedSize64)),
+				"compressSize": f.CompressedSize64,
+				"modified":     f.Modified.Format("2006-01-02 15:04"),
+				"previewType":  ptVal,
+			})
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"name":              safeName,
+		"entries":           entries,
+		"totalFiles":        totalFiles,
+		"totalDirs":         totalDirs,
+		"totalSize":         totalSize,
+		"totalSizeText":     formatSize(int64(totalSize)),
+		"totalCompressSize": totalCompress,
+		"totalCompressText": formatSize(int64(totalCompress)),
+		"truncated":         len(zr.File) > maxEntries,
+	})
+}
+
+func handlePreviewZipEntry(w http.ResponseWriter, r *http.Request, rawName string) {
+	_, fp, ok := getSafeFilePath(rawName)
+	if !ok {
+		writeJSONError(w, 400, "非法文件名")
+		return
+	}
+	entryPath := r.URL.Query().Get("path")
+	rawMode := r.URL.Query().Get("raw") == "1"
+	zr, err := zip.OpenReader(fp)
+	if err != nil {
+		writeJSONError(w, 400, "读取 ZIP 失败: "+err.Error())
+		return
+	}
+	defer zr.Close()
+
+	var target *zip.File
+	for _, f := range zr.File {
+		if f.Name == entryPath {
+			target = f
+			break
+		}
+	}
+	if target == nil {
+		writeJSONError(w, 404, "压缩包内未找到该文件")
+		return
+	}
+	if target.FileInfo().IsDir() || strings.HasSuffix(target.Name, "/") {
+		writeJSONError(w, 400, "不支持预览文件夹")
+		return
+	}
+	if target.UncompressedSize64 > MAX_ZIP_ENTRY_PREVIEW_BYTES {
+		writeJSONError(w, 413, "压缩包内单文件超过 10MB，请下载后查看")
+		return
+	}
+	rc, err := target.Open()
+	if err != nil {
+		writeJSONError(w, 500, "打开压缩包条目失败")
+		return
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, MAX_ZIP_ENTRY_PREVIEW_BYTES+1))
+	if err != nil {
+		writeJSONError(w, 500, "读取压缩包条目失败")
+		return
+	}
+	if rawMode {
+		ct := mime.TypeByExtension(filepath.Ext(target.Name))
+		if ct == "" || strings.HasPrefix(ct, "text/html") {
+			ct = "application/octet-stream"
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Type", ct)
+		_, _ = w.Write(data)
+		return
+	}
+	truncated := len(data) > MAX_PREVIEW_BYTES
+	if truncated {
+		data = data[:MAX_PREVIEW_BYTES]
+	}
+	pt := getPreviewType(target.Name)
+	if pt == "" {
+		pt = "text"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"name":        target.Name,
+		"size":        target.UncompressedSize64,
+		"truncated":   truncated,
+		"previewType": pt,
+		"content":     string(data),
+	})
+}
+
+// POST /api/file/{filename}/lock → 锁定或解锁文件
+func handleToggleLock(w http.ResponseWriter, r *http.Request, rawName string) {
+	safeName, fp, ok := getSafeFilePath(rawName)
+	if !ok {
+		writeJSONError(w, 400, "非法文件名")
+		return
+	}
+	if _, err := os.Stat(fp); os.IsNotExist(err) {
+		writeJSONError(w, 404, "文件不存在")
+		return
+	}
+	locked := loadLockedFiles()
+	var body struct {
+		Locked *bool `json:"locked"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	var newState bool
+	if body.Locked != nil {
+		newState = *body.Locked
+	} else {
+		newState = !locked[safeName]
+	}
+	if newState {
+		locked[safeName] = true
+	} else {
+		delete(locked, safeName)
+	}
+	saveLockedFiles(locked)
+	broadcastWS(map[string]interface{}{
+		"type":   "file_lock_changed",
+		"name":   safeName,
+		"locked": newState,
+	})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":     true,
+		"name":   safeName,
+		"locked": newState,
+	})
+}
+
+// DELETE /api/file/{filename} → 删除指定文件
+func handleDeleteFile(w http.ResponseWriter, r *http.Request) {
+	rawName := strings.TrimPrefix(r.URL.Path, "/api/file/")
+	safeName, fp, ok := getSafeFilePath(rawName)
+	if !ok {
+		writeJSONError(w, 400, "缺少或非法文件名")
+		return
+	}
+	if _, err := os.Stat(fp); os.IsNotExist(err) {
+		writeJSONError(w, 404, "文件不存在")
+		return
+	}
+	if loadLockedFiles()[safeName] {
+		writeJSONError(w, 403, "文件已锁定，无法删除，请先解锁")
+		return
+	}
+	_ = os.Remove(fp)
+	broadcastWS(map[string]interface{}{
+		"type": "file_removed",
+		"name": safeName,
+	})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":      true,
+		"deleted": safeName,
+	})
+}
+
+// DELETE /api/files → 清空未锁定文件
 func handleClearFiles(w http.ResponseWriter, r *http.Request) {
+	locked := loadLockedFiles()
 	entries, _ := os.ReadDir(uploadDir)
 	n := 0
+	skipped := 0
 	for _, entry := range entries {
 		if !entry.IsDir() {
-			os.Remove(filepath.Join(uploadDir, entry.Name()))
+			if locked[entry.Name()] {
+				skipped++
+				continue
+			}
+			_ = os.Remove(filepath.Join(uploadDir, entry.Name()))
 			n++
 		}
 	}
 	broadcastWS(map[string]interface{}{
-		"type": "files_cleared",
+		"type":       "files_cleared",
+		"keptLocked": skipped > 0,
 	})
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"ok":          true,
-		"deletedCount": n,
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":                 true,
+		"deletedCount":       n,
+		"skippedLockedCount": skipped,
 	})
 }
 
@@ -742,6 +1092,9 @@ func setupRoutes() http.Handler {
 	mux.HandleFunc("/api/upload/merge", handleUploadMerge)
 	mux.HandleFunc("/download/", handleDownload)
 	mux.HandleFunc("/api/thumbnail/", handleThumbnail)
+	mux.HandleFunc("/api/preview/raw/", handlePreviewRaw)
+	mux.HandleFunc("/api/preview/text/", handlePreviewText)
+	mux.HandleFunc("/api/preview/zip/", handlePreviewZip)
 	mux.HandleFunc("/api/text/history", handleTextHistory)
 	mux.HandleFunc("/api/text/json", handleAddTextJSON)
 
@@ -758,7 +1111,10 @@ func setupRoutes() http.Handler {
 	})
 
 	mux.HandleFunc("/api/file/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/file/")
+		if r.Method == http.MethodPost && strings.HasSuffix(rest, "/lock") {
+			handleToggleLock(w, r, strings.TrimSuffix(rest, "/lock"))
+		} else if r.Method == http.MethodDelete {
 			handleDeleteFile(w, r)
 		} else {
 			http.Error(w, `{"error":"Method not allowed"}`, 405)
@@ -787,6 +1143,7 @@ func main() {
 	uploadDir = "uploads"
 	chunkDir = filepath.Join(uploadDir, "chunks")
 	historyFile = "history.json"
+	lockedFile = "locked_files.json"
 
 	os.MkdirAll(uploadDir, 0755)
 	os.MkdirAll(chunkDir, 0755)

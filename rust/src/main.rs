@@ -1,18 +1,22 @@
 use actix_multipart::Multipart;
 use actix_web::{web, App, Error, HttpRequest, HttpResponse, HttpServer};
 use chrono::Utc;
+use flate2::read::DeflateDecoder;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use tokio::fs as tokio_fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 
 // ─── 配置 ──────────────────────────────────────────────────────────
 const MAX_HISTORY: usize = 50;
 const FILE_EXPIRE_HOURS: u64 = 24;
 const DEFAULT_PORT: u16 = 9800;
+const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ZIP_ENTRY_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
 
 // ─── 数据类型 ──────────────────────────────────────────────────────
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +28,9 @@ struct FileInfo {
     icon: String,
     #[serde(rename = "isImage")]
     is_image: bool,
+    #[serde(rename = "previewType")]
+    preview_type: Option<String>,
+    locked: bool,
     modified: String,
     url: String,
 }
@@ -121,6 +128,7 @@ struct TextHistoryQuery {
 struct AppState {
     upload_dir: PathBuf,
     history_file: PathBuf,
+    locked_file: PathBuf,
     port: u16,
     ws_tx: broadcast::Sender<String>,
 }
@@ -161,17 +169,22 @@ fn file_icon(name: &str) -> String {
     match ext.as_str() {
         "pdf" => "📄",
         "doc" | "docx" => "📝",
-        "xls" | "xlsx" => "📊",
+        "xls" | "xlsx" | "csv" => "📊",
         "ppt" | "pptx" => "📽️",
         "zip" | "rar" | "7z" | "tar" | "gz" => "📦",
-        "mp3" | "wav" => "🎵",
-        "mp4" | "avi" | "mkv" | "mov" => "🎬",
-        "jpg" | "jpeg" | "png" | "gif" | "webp" => "🖼️",
-        "txt" | "md" | "json" => "📃",
+        "mp3" | "wav" | "ogg" | "flac" | "aac" | "m4a" | "opus" | "wma" => "🎵",
+        "mp4" | "avi" | "mkv" | "mov" | "webm" | "m4v" | "ogv" => "🎬",
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "ico" => "🖼️",
+        "md" | "markdown" => "📝",
+        "txt" | "json" | "yaml" | "yml" | "xml" | "log" => "📃",
         "py" => "🐍",
-        "js" | "ts" => "⚡",
-        "html" => "🌐",
-        "css" => "🎨",
+        "js" | "ts" | "jsx" | "tsx" => "⚡",
+        "html" | "htm" => "🌐",
+        "css" | "scss" => "🎨",
+        "rs" => "🦀",
+        "go" => "🐹",
+        "sql" => "🗄️",
+        "sh" => "🐚",
         "exe" => "⚙️",
         "apk" => "📱",
         _ => "📎",
@@ -187,8 +200,63 @@ fn is_image(name: &str) -> bool {
         .to_lowercase();
     matches!(
         ext.as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "ico"
     )
+}
+
+fn get_preview_type(name: &str) -> Option<String> {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let pt = match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "ico" => "image",
+        "mp4" | "webm" | "ogv" | "mov" | "m4v" | "mkv" | "avi" => "video",
+        "mp3" | "wav" | "ogg" | "flac" | "aac" | "m4a" | "opus" | "wma" => "audio",
+        "md" | "markdown" => "markdown",
+        "pdf" => "pdf",
+        "zip" => "zip",
+        "json" => "json",
+        "csv" => "csv",
+        "txt" | "log" | "py" | "js" | "ts" | "jsx" | "tsx" | "html" | "htm" | "css" | "scss"
+        | "xml" | "yaml" | "yml" | "sh" | "bash" | "ini" | "conf" | "cfg" | "toml" | "sql"
+        | "rs" | "go" | "java" | "c" | "cpp" | "h" | "hpp" | "env" | "gitignore"
+        | "properties" => "text",
+        _ => return None,
+    };
+    Some(pt.to_string())
+}
+
+fn load_locked_files(locked_file: &Path) -> HashSet<String> {
+    if locked_file.exists() {
+        if let Ok(data) = std::fs::read_to_string(locked_file) {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&data) {
+                return list.into_iter().collect();
+            }
+        }
+    }
+    HashSet::new()
+}
+
+fn save_locked_files(locked_file: &Path, locked: &HashSet<String>) {
+    let mut list: Vec<String> = locked.iter().cloned().collect();
+    list.sort();
+    if let Ok(data) = serde_json::to_string_pretty(&list) {
+        let _ = std::fs::write(locked_file, data);
+    }
+}
+
+fn get_safe_filepath(upload_dir: &Path, filename: &str) -> Option<(String, PathBuf)> {
+    let safe_name = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.trim().to_string())?;
+    if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+        return None;
+    }
+    let target = upload_dir.join(&safe_name);
+    Some((safe_name, target))
 }
 
 fn load_history(history_file: &Path) -> Vec<TextEntry> {
@@ -213,17 +281,22 @@ fn save_history(history_file: &Path, items: &[TextEntry]) {
     }
 }
 
-fn cleanup_expired_sync(upload_dir: &Path) {
+fn cleanup_expired_sync(upload_dir: &Path, locked_file: &Path) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let expire_secs = FILE_EXPIRE_HOURS * 3600;
+    let locked = load_locked_files(locked_file);
 
     if let Ok(entries) = std::fs::read_dir(upload_dir) {
         for entry in entries.flatten() {
             if let Ok(metadata) = entry.metadata() {
                 if metadata.is_file() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if locked.contains(&name) {
+                        continue;
+                    }
                     let modified = metadata
                         .modified()
                         .ok()
@@ -268,7 +341,8 @@ async fn index() -> HttpResponse {
 
 // GET /api/info
 async fn server_info(state: web::Data<AppState>) -> HttpResponse {
-    cleanup_expired_sync(&state.upload_dir);
+    cleanup_expired_sync(&state.upload_dir, &state.locked_file);
+    let locked = load_locked_files(&state.locked_file);
 
     let mut file_infos = Vec::new();
     let mut total_size: u64 = 0;
@@ -301,6 +375,8 @@ async fn server_info(state: web::Data<AppState>) -> HttpResponse {
                 url: format!("/download/{}", name),
                 icon: file_icon(&name),
                 is_image: is_image(&name),
+                preview_type: get_preview_type(&name),
+                locked: locked.contains(&name),
                 size_text: format_size(size),
                 name,
                 size,
@@ -383,10 +459,15 @@ Base: {b} | Docs: {b}/docs | Health: {b}/api/status
 
 ## 文件
 curl -X POST {b}/api/upload -F "file=@x.txt"     # 上传
-curl {b}/api/info                                    # 列出文件
+curl {b}/api/info                                    # 列出文件 (含 locked/previewType)
 curl -O {b}/download/filename                        # 下载
-curl -X DELETE {b}/api/file/filename                 # 删除
-curl -X DELETE {b}/api/files                         # 清空
+curl {b}/api/preview/raw/filename                    # 在线预览原始流(支持Range)
+curl {b}/api/preview/text/filename                   # 在线预览文本/MD/JSON/CSV
+curl {b}/api/preview/zip/filename                    # 查看ZIP压缩包目录
+curl "{b}/api/preview/zip/filename/entry?path=a.txt" # 预览ZIP内单个文件
+curl -X POST {b}/api/file/filename/lock -H "Content-Type: application/json" -d '{{"locked":true}}'  # 锁定/解锁文件(防自动/误删)
+curl -X DELETE {b}/api/file/filename                 # 删除(已锁定返回403)
+curl -X DELETE {b}/api/files                         # 清空未锁定文件(保留锁定文件)
 
 ## 文字
 curl -X POST {b}/api/text/json -H "Content-Type: application/json" -d '{{"text":"hello"}}'  # 发文字(AI推荐)
@@ -473,6 +554,8 @@ async fn upload_file(
             "sizeText": format_size(size),
             "icon": file_icon(&final_name),
             "isImage": is_image(&final_name),
+            "previewType": get_preview_type(&final_name),
+            "locked": false,
             "modified": now,
             "url": format!("/download/{}", final_name)
         });
@@ -658,6 +741,8 @@ async fn merge_chunks(
         "sizeText": format_size(total_size),
         "icon": file_icon(&final_name),
         "isImage": is_image(&final_name),
+        "previewType": get_preview_type(&final_name),
+        "locked": false,
         "modified": now,
         "url": format!("/download/{}", final_name),
     });
@@ -734,36 +819,435 @@ async fn thumbnail(
         .streaming(stream)
 }
 
+fn guess_mime(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "m4a" => "audio/mp4",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "json" => "application/json; charset=utf-8",
+        "md" | "markdown" | "txt" | "log" | "csv" | "html" | "htm" | "css" | "js" | "ts"
+        | "py" | "rs" | "go" | "yaml" | "yml" | "xml" | "sh" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+struct ZipParsedEntry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+    compress_size: u64,
+    method: u16,
+    local_header_offset: usize,
+    modified: String,
+}
+
+fn read_u16_le(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn parse_zip_directory(buf: &[u8]) -> Result<Vec<ZipParsedEntry>, String> {
+    if buf.len() < 22 {
+        return Err("无效的 ZIP 压缩包".to_string());
+    }
+    let min_off = buf.len().saturating_sub(65557);
+    let mut eocd_off = None;
+    let mut i = buf.len() - 22;
+    loop {
+        if read_u32_le(buf, i) == 0x06054b50 {
+            eocd_off = Some(i);
+            break;
+        }
+        if i <= min_off {
+            break;
+        }
+        i -= 1;
+    }
+    let eocd = eocd_off.ok_or_else(|| "无效的 ZIP 压缩包".to_string())?;
+    let total_entries = read_u16_le(buf, eocd + 10) as usize;
+    let cd_offset = read_u32_le(buf, eocd + 16) as usize;
+
+    let mut entries = Vec::new();
+    let mut pos = cd_offset;
+    for _ in 0..total_entries {
+        if pos + 46 > buf.len() || read_u32_le(buf, pos) != 0x02014b50 {
+            break;
+        }
+        let method = read_u16_le(buf, pos + 10);
+        let mod_time = read_u16_le(buf, pos + 12);
+        let mod_date = read_u16_le(buf, pos + 14);
+        let compress_size = read_u32_le(buf, pos + 20) as u64;
+        let file_size = read_u32_le(buf, pos + 24) as u64;
+        let name_len = read_u16_le(buf, pos + 28) as usize;
+        let extra_len = read_u16_le(buf, pos + 30) as usize;
+        let comment_len = read_u16_le(buf, pos + 32) as usize;
+        let local_header_offset = read_u32_le(buf, pos + 42) as usize;
+        if pos + 46 + name_len > buf.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&buf[pos + 46..pos + 46 + name_len]).to_string();
+        let year = ((mod_date >> 9) & 0x7f) + 1980;
+        let month = (mod_date >> 5) & 0x0f;
+        let day = mod_date & 0x1f;
+        let hour = (mod_time >> 11) & 0x1f;
+        let min = (mod_time >> 5) & 0x3f;
+        let is_dir = name.ends_with('/');
+        entries.push(ZipParsedEntry {
+            name,
+            is_dir,
+            size: file_size,
+            compress_size,
+            method,
+            local_header_offset,
+            modified: format!("{:04}-{:02}-{:02} {:02}:{:02}", year, month, day, hour, min),
+        });
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+fn extract_zip_entry(buf: &[u8], entry: &ZipParsedEntry) -> Result<Vec<u8>, String> {
+    let lh = entry.local_header_offset;
+    if lh + 30 > buf.len() || read_u32_le(buf, lh) != 0x04034b50 {
+        return Err("ZIP 条目头损坏".to_string());
+    }
+    let name_len = read_u16_le(buf, lh + 26) as usize;
+    let extra_len = read_u16_le(buf, lh + 28) as usize;
+    let data_start = lh + 30 + name_len + extra_len;
+    let data_end = data_start.saturating_add(entry.compress_size as usize);
+    if data_end > buf.len() {
+        return Err("ZIP 条目数据越界".to_string());
+    }
+    let comp = &buf[data_start..data_end];
+    match entry.method {
+        0 => Ok(comp.to_vec()),
+        8 => {
+            let mut dec = DeflateDecoder::new(comp);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)
+                .map_err(|e| format!("解压失败: {}", e))?;
+            Ok(out)
+        }
+        m => Err(format!("不支持的压缩算法 ({})", m)),
+    }
+}
+
+// GET /api/preview/raw/{filename}
+async fn preview_raw(
+    req: HttpRequest,
+    path: web::Path<String>,
+    state: web::Data<AppState>,
+) -> HttpResponse {
+    let raw_name = path.into_inner();
+    let Some((safe_name, file_path)) = get_safe_filepath(&state.upload_dir, &raw_name) else {
+        return HttpResponse::BadRequest().json(serde_json::json!({"detail": "非法文件名"}));
+    };
+    let Ok(meta) = tokio_fs::metadata(&file_path).await else {
+        return HttpResponse::NotFound().json(serde_json::json!({"detail": "文件不存在"}));
+    };
+    let total = meta.len();
+    let mime_type = guess_mime(&safe_name);
+
+    if let Some(range_hdr) = req.headers().get("range").and_then(|h| h.to_str().ok()) {
+        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+            let parts: Vec<&str> = spec.split('-').collect();
+            if parts.len() == 2 && total > 0 {
+                let start = parts[0].parse::<u64>().unwrap_or(0);
+                let end = if parts[1].is_empty() {
+                    total - 1
+                } else {
+                    parts[1].parse::<u64>().unwrap_or(total - 1).min(total - 1)
+                };
+                if start <= end && start < total {
+                    let len = (end - start + 1) as usize;
+                    if let Ok(mut f) = tokio_fs::File::open(&file_path).await {
+                        if f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                            let mut buf = vec![0u8; len];
+                            if f.read_exact(&mut buf).await.is_ok() {
+                                return HttpResponse::PartialContent()
+                                    .insert_header(("Content-Type", mime_type))
+                                    .insert_header(("Accept-Ranges", "bytes"))
+                                    .insert_header((
+                                        "Content-Range",
+                                        format!("bytes {}-{}/{}", start, end, total),
+                                    ))
+                                    .insert_header(("X-Content-Type-Options", "nosniff"))
+                                    .body(buf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match tokio_fs::read(&file_path).await {
+        Ok(data) => HttpResponse::Ok()
+            .insert_header(("Content-Type", mime_type))
+            .insert_header(("Accept-Ranges", "bytes"))
+            .insert_header(("X-Content-Type-Options", "nosniff"))
+            .body(data),
+        Err(_) => HttpResponse::InternalServerError()
+            .json(serde_json::json!({"detail": "读取文件失败"})),
+    }
+}
+
+// GET /api/preview/text/{filename}
+async fn preview_text(
+    path: web::Path<String>,
+    state: web::Data<AppState>,
+) -> HttpResponse {
+    let raw_name = path.into_inner();
+    let Some((safe_name, file_path)) = get_safe_filepath(&state.upload_dir, &raw_name) else {
+        return HttpResponse::BadRequest().json(serde_json::json!({"detail": "非法文件名"}));
+    };
+    let Ok(meta) = tokio_fs::metadata(&file_path).await else {
+        return HttpResponse::NotFound().json(serde_json::json!({"detail": "文件不存在"}));
+    };
+    let total_size = meta.len();
+    let Ok(mut f) = tokio_fs::File::open(&file_path).await else {
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({"detail": "读取文件失败"}));
+    };
+    let to_read = (total_size as usize).min(MAX_PREVIEW_BYTES);
+    let mut buf = vec![0u8; to_read];
+    if f.read_exact(&mut buf).await.is_err() {
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({"detail": "读取文件失败"}));
+    }
+    let pt = get_preview_type(&safe_name).unwrap_or_else(|| "text".to_string());
+    HttpResponse::Ok().json(serde_json::json!({
+        "name": safe_name,
+        "size": total_size,
+        "truncated": total_size as usize > MAX_PREVIEW_BYTES,
+        "previewType": pt,
+        "content": String::from_utf8_lossy(&buf).to_string()
+    }))
+}
+
+// GET /api/preview/zip/{filename}
+async fn preview_zip(
+    path: web::Path<String>,
+    state: web::Data<AppState>,
+) -> HttpResponse {
+    let raw_name = path.into_inner();
+    let Some((safe_name, file_path)) = get_safe_filepath(&state.upload_dir, &raw_name) else {
+        return HttpResponse::BadRequest().json(serde_json::json!({"detail": "非法文件名"}));
+    };
+    let Ok(buf) = tokio_fs::read(&file_path).await else {
+        return HttpResponse::NotFound().json(serde_json::json!({"detail": "文件不存在"}));
+    };
+    match parse_zip_directory(&buf) {
+        Ok(all) => {
+            let mut total_files = 0usize;
+            let mut total_dirs = 0usize;
+            let mut total_size = 0u64;
+            let mut total_compress = 0u64;
+            for e in &all {
+                if e.is_dir {
+                    total_dirs += 1;
+                } else {
+                    total_files += 1;
+                    total_size += e.size;
+                    total_compress += e.compress_size;
+                }
+            }
+            let max_entries = 2000;
+            let entries: Vec<_> = all
+                .iter()
+                .take(max_entries)
+                .map(|e| {
+                    serde_json::json!({
+                        "name": e.name,
+                        "rawName": e.name,
+                        "isDir": e.is_dir,
+                        "size": e.size,
+                        "sizeText": format_size(e.size),
+                        "compressSize": e.compress_size,
+                        "modified": e.modified,
+                        "previewType": if e.is_dir { None } else { get_preview_type(&e.name) }
+                    })
+                })
+                .collect();
+            HttpResponse::Ok().json(serde_json::json!({
+                "name": safe_name,
+                "entries": entries,
+                "totalFiles": total_files,
+                "totalDirs": total_dirs,
+                "totalSize": total_size,
+                "totalSizeText": format_size(total_size),
+                "totalCompressSize": total_compress,
+                "totalCompressText": format_size(total_compress),
+                "truncated": all.len() > max_entries
+            }))
+        }
+        Err(e) => HttpResponse::BadRequest().json(serde_json::json!({"detail": e})),
+    }
+}
+
+#[derive(Deserialize)]
+struct ZipEntryQuery {
+    path: String,
+    raw: Option<u8>,
+}
+
+// GET /api/preview/zip/{filename}/entry
+async fn preview_zip_entry(
+    path: web::Path<String>,
+    query: web::Query<ZipEntryQuery>,
+    state: web::Data<AppState>,
+) -> HttpResponse {
+    let raw_name = path.into_inner();
+    let Some((_, file_path)) = get_safe_filepath(&state.upload_dir, &raw_name) else {
+        return HttpResponse::BadRequest().json(serde_json::json!({"detail": "非法文件名"}));
+    };
+    let Ok(buf) = tokio_fs::read(&file_path).await else {
+        return HttpResponse::NotFound().json(serde_json::json!({"detail": "文件不存在"}));
+    };
+    let entries = match parse_zip_directory(&buf) {
+        Ok(e) => e,
+        Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({"detail": e})),
+    };
+    let Some(entry) = entries.iter().find(|e| e.name == query.path) else {
+        return HttpResponse::NotFound().json(serde_json::json!({"detail": "压缩包内未找到该文件"}));
+    };
+    if entry.is_dir {
+        return HttpResponse::BadRequest().json(serde_json::json!({"detail": "不支持预览文件夹"}));
+    }
+    if entry.size as usize > MAX_ZIP_ENTRY_PREVIEW_BYTES {
+        return HttpResponse::PayloadTooLarge()
+            .json(serde_json::json!({"detail": "压缩包内单文件超过 10MB，请下载后查看"}));
+    }
+    let data = match extract_zip_entry(&buf, entry) {
+        Ok(d) => d,
+        Err(e) => return HttpResponse::BadRequest().json(serde_json::json!({"detail": e})),
+    };
+    if query.raw.unwrap_or(0) == 1 {
+        let ct = guess_mime(&entry.name);
+        return HttpResponse::Ok()
+            .insert_header(("Content-Type", ct))
+            .insert_header(("X-Content-Type-Options", "nosniff"))
+            .body(data);
+    }
+    let truncated = data.len() > MAX_PREVIEW_BYTES;
+    let slice = &data[..data.len().min(MAX_PREVIEW_BYTES)];
+    let pt = get_preview_type(&entry.name).unwrap_or_else(|| "text".to_string());
+    HttpResponse::Ok().json(serde_json::json!({
+        "name": entry.name,
+        "size": data.len(),
+        "truncated": truncated,
+        "previewType": pt,
+        "content": String::from_utf8_lossy(slice).to_string()
+    }))
+}
+
+#[derive(Deserialize)]
+struct LockBody {
+    locked: Option<bool>,
+}
+
+// POST /api/file/{filename}/lock
+async fn toggle_file_lock(
+    path: web::Path<String>,
+    body: Option<web::Json<LockBody>>,
+    state: web::Data<AppState>,
+) -> HttpResponse {
+    let raw_name = path.into_inner();
+    let Some((safe_name, file_path)) = get_safe_filepath(&state.upload_dir, &raw_name) else {
+        return HttpResponse::BadRequest().json(serde_json::json!({"detail": "非法文件名"}));
+    };
+    if !file_path.exists() {
+        return HttpResponse::NotFound().json(serde_json::json!({"detail": "文件不存在"}));
+    }
+    let mut locked = load_locked_files(&state.locked_file);
+    let new_state = body
+        .and_then(|b| b.locked)
+        .unwrap_or_else(|| !locked.contains(&safe_name));
+    if new_state {
+        locked.insert(safe_name.clone());
+    } else {
+        locked.remove(&safe_name);
+    }
+    save_locked_files(&state.locked_file, &locked);
+    state.broadcast(&WsMessageOut {
+        msg_type: "file_lock_changed".to_string(),
+        data: serde_json::json!({ "name": safe_name, "locked": new_state }),
+    });
+    HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "name": safe_name,
+        "locked": new_state
+    }))
+}
+
 // DELETE /api/file/{filename}
 async fn delete_file(
     path: web::Path<String>,
     state: web::Data<AppState>,
 ) -> HttpResponse {
-    let filename = path.into_inner();
-    let file_path = state.upload_dir.join(&filename);
-
-    if file_path.exists() {
-        let _ = tokio_fs::remove_file(&file_path).await;
+    let raw_name = path.into_inner();
+    let Some((safe_name, file_path)) = get_safe_filepath(&state.upload_dir, &raw_name) else {
+        return HttpResponse::BadRequest().json(serde_json::json!({"detail": "非法文件名"}));
+    };
+    if !file_path.exists() {
+        return HttpResponse::NotFound().json(serde_json::json!({"detail": "文件不存在"}));
     }
+    if load_locked_files(&state.locked_file).contains(&safe_name) {
+        return HttpResponse::Forbidden()
+            .json(serde_json::json!({"detail": "文件已锁定，无法删除，请先解锁"}));
+    }
+    let _ = tokio_fs::remove_file(&file_path).await;
 
     state.broadcast(&WsMessageOut {
         msg_type: "file_removed".to_string(),
-        data: serde_json::json!({ "name": filename }),
+        data: serde_json::json!({ "name": safe_name }),
     });
 
     HttpResponse::Ok().json(FileDeleteResponse {
         ok: true,
-        deleted: filename,
+        deleted: safe_name,
     })
 }
 
 // DELETE /api/files
 async fn clear_files(state: web::Data<AppState>) -> HttpResponse {
+    let locked = load_locked_files(&state.locked_file);
     let mut count = 0;
+    let mut skipped = 0;
     if let Ok(entries) = std::fs::read_dir(&state.upload_dir) {
         for entry in entries.flatten() {
             if let Ok(metadata) = entry.metadata() {
                 if metadata.is_file() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if locked.contains(&name) {
+                        skipped += 1;
+                        continue;
+                    }
                     let _ = std::fs::remove_file(entry.path());
                     count += 1;
                 }
@@ -773,13 +1257,14 @@ async fn clear_files(state: web::Data<AppState>) -> HttpResponse {
 
     state.broadcast(&WsMessageOut {
         msg_type: "files_cleared".to_string(),
-        data: serde_json::Value::Null,
+        data: serde_json::json!({ "keptLocked": skipped > 0 }),
     });
 
-    HttpResponse::Ok().json(DeleteResponse {
-        ok: true,
-        deleted_count: count,
-    })
+    HttpResponse::Ok().json(serde_json::json!({
+        "ok": true,
+        "deletedCount": count,
+        "skippedLockedCount": skipped
+    }))
 }
 
 // POST /api/text (表单)
@@ -953,6 +1438,7 @@ async fn main() -> std::io::Result<()> {
     std::fs::create_dir_all(&upload_dir)?;
 
     let history_file = PathBuf::from("./history.json");
+    let locked_file = PathBuf::from("./locked_files.json");
     let ip = get_local_ip();
 
     println!();
@@ -969,6 +1455,7 @@ async fn main() -> std::io::Result<()> {
     let state = web::Data::new(AppState {
         upload_dir,
         history_file,
+        locked_file,
         port,
         ws_tx,
     });
@@ -988,6 +1475,11 @@ async fn main() -> std::io::Result<()> {
             .route("/api/upload/merge", web::post().to(merge_chunks))
             .route("/download/{filename:.*}", web::get().to(download_file))
             .route("/api/thumbnail/{filename:.*}", web::get().to(thumbnail))
+            .route("/api/preview/raw/{filename:.*}", web::get().to(preview_raw))
+            .route("/api/preview/text/{filename:.*}", web::get().to(preview_text))
+            .route("/api/preview/zip/{filename}/entry", web::get().to(preview_zip_entry))
+            .route("/api/preview/zip/{filename:.*}", web::get().to(preview_zip))
+            .route("/api/file/{filename}/lock", web::post().to(toggle_file_lock))
             .route("/api/file/{filename:.*}", web::delete().to(delete_file))
             .route("/api/files", web::delete().to(clear_files))
             .route("/api/text", web::post().to(add_text_form))

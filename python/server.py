@@ -9,12 +9,14 @@ import time
 import socket
 import argparse
 import asyncio
+import zipfile
+import mimetypes
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, WebSocket, Query, Body, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 import uvicorn
 import qrcode
 import io
@@ -26,9 +28,12 @@ BASE_DIR = Path(__file__).parent
 UPLOAD_DIR = BASE_DIR / "uploads"
 CHUNK_DIR = BASE_DIR / "chunks"
 HISTORY_FILE = BASE_DIR / "history.json"
+LOCKED_FILE = BASE_DIR / "locked_files.json"
 MAX_FILE_SIZE = None  # 不限制文件大小
 MAX_HISTORY = 50
 FILE_EXPIRE_HOURS = 24
+MAX_PREVIEW_BYTES = 2 * 1024 * 1024
+MAX_ZIP_ENTRY_PREVIEW_BYTES = 10 * 1024 * 1024
 UPLOAD_DIR.mkdir(exist_ok=True)
 CHUNK_DIR.mkdir(exist_ok=True)
 
@@ -92,22 +97,68 @@ def format_size(size: int) -> str:
         size /= 1024
     return f"{size:.1f} TB"
 
+def load_locked_files() -> set[str]:
+    if LOCKED_FILE.exists():
+        try:
+            data = json.loads(LOCKED_FILE.read_text("utf-8"))
+            if isinstance(data, list):
+                return set(str(x) for x in data)
+        except Exception:
+            pass
+    return set()
+
+def save_locked_files(locked: set[str]):
+    try:
+        LOCKED_FILE.write_text(json.dumps(sorted(locked), ensure_ascii=False, indent=2), "utf-8")
+    except Exception:
+        pass
+
 def file_icon(name: str) -> str:
     ext = Path(name).suffix.lower()
-    m = {".pdf":"📄",".doc":"📝",".docx":"📝",".xls":"📊",".xlsx":"📊",".ppt":"📽️",".pptx":"📽️",
-         ".zip":"📦",".rar":"📦",".7z":"📦",".tar":"📦",".gz":"📦",".mp3":"🎵",".wav":"🎵",
-         ".mp4":"🎬",".avi":"🎬",".mkv":"🎬",".mov":"🎬",".jpg":"🖼️",".jpeg":"🖼️",".png":"🖼️",
-         ".gif":"🖼️",".webp":"🖼️",".txt":"📃",".md":"📃",".json":"📃",".py":"🐍",".js":"⚡",
-         ".ts":"⚡",".html":"🌐",".css":"🎨",".exe":"⚙️",".apk":"📱"}
+    m = {".pdf":"📄",".doc":"📝",".docx":"📝",".xls":"📊",".xlsx":"📊",".csv":"📊",".ppt":"📽️",".pptx":"📽️",
+         ".zip":"📦",".rar":"📦",".7z":"📦",".tar":"📦",".gz":"📦",
+         ".mp3":"🎵",".wav":"🎵",".ogg":"🎵",".flac":"🎵",".aac":"🎵",".m4a":"🎵",".opus":"🎵",".wma":"🎵",
+         ".mp4":"🎬",".avi":"🎬",".mkv":"🎬",".mov":"🎬",".webm":"🎬",".m4v":"🎬",".ogv":"🎬",
+         ".jpg":"🖼️",".jpeg":"🖼️",".png":"🖼️",".gif":"🖼️",".webp":"🖼️",".bmp":"🖼️",".svg":"🖼️",".ico":"🖼️",
+         ".txt":"📃",".md":"📝",".markdown":"📝",".json":"📃",".yaml":"📃",".yml":"📃",".xml":"📃",".log":"📃",
+         ".py":"🐍",".js":"⚡",".ts":"⚡",".jsx":"⚡",".tsx":"⚡",".html":"🌐",".htm":"🌐",".css":"🎨",".scss":"🎨",
+         ".rs":"🦀",".go":"🐹",".sql":"🗄️",".sh":"🐚",".exe":"⚙️",".apk":"📱"}
     return m.get(ext, "📎")
 
 def is_image(name: str) -> bool:
-    return Path(name).suffix.lower() in {".jpg",".jpeg",".png",".gif",".webp",".bmp"}
+    return Path(name).suffix.lower() in {".jpg",".jpeg",".png",".gif",".webp",".bmp",".svg",".ico"}
+
+def get_preview_type(name: str) -> Optional[str]:
+    ext = Path(name).suffix.lower()
+    if ext in {".jpg",".jpeg",".png",".gif",".webp",".bmp",".svg",".ico"}:
+        return "image"
+    if ext in {".mp4",".webm",".ogv",".mov",".m4v",".mkv",".avi"}:
+        return "video"
+    if ext in {".mp3",".wav",".ogg",".flac",".aac",".m4a",".opus",".wma"}:
+        return "audio"
+    if ext in {".md",".markdown"}:
+        return "markdown"
+    if ext == ".pdf":
+        return "pdf"
+    if ext == ".zip":
+        return "zip"
+    if ext == ".json":
+        return "json"
+    if ext == ".csv":
+        return "csv"
+    if ext in {
+        ".txt",".log",".py",".js",".ts",".jsx",".tsx",".html",".htm",".css",".scss",
+        ".xml",".yaml",".yml",".sh",".bash",".ini",".conf",".cfg",".toml",".sql",
+        ".rs",".go",".java",".c",".cpp",".h",".hpp",".env",".gitignore",".properties"
+    }:
+        return "text"
+    return None
 
 def cleanup_expired():
     now = time.time()
+    locked = load_locked_files()
     for f in UPLOAD_DIR.iterdir():
-        if f.is_file() and now - f.stat().st_mtime > FILE_EXPIRE_HOURS * 3600:
+        if f.is_file() and f.name not in locked and now - f.stat().st_mtime > FILE_EXPIRE_HOURS * 3600:
             try: f.unlink()
             except Exception: pass
     for f in CHUNK_DIR.iterdir():
@@ -212,6 +263,8 @@ async def merge_chunks(body: dict = Body(...)):
         "sizeText": format_size(size),
         "icon": file_icon(dest.name),
         "isImage": is_image(dest.name),
+        "previewType": get_preview_type(dest.name),
+        "locked": False,
         "modified": datetime.now().isoformat(),
         "url": f"/download/{dest.name}"
     }
@@ -277,7 +330,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","Ping
 .text-history{display:flex;flex-direction:column;gap:6px;max-height:400px;overflow-y:auto}
 .text-item{display:flex;align-items:flex-start;gap:10px;padding:10px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;transition:all .15s}
 .text-item:hover{border-color:var(--primary);background:var(--primary-light)}
-.text-item-content{flex:1;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-all;max-height:100px;overflow:hidden}
+.text-item-content{flex:1;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-all;max-height:100px;overflow:hidden;cursor:pointer}
+.modal-box.text-modal{max-width:1000px;width:92%;text-align:left}
+.text-modal-content{max-height:80vh;overflow-y:auto;white-space:pre-wrap;word-break:break-all;font-size:14px;line-height:1.7;padding:12px 16px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface2);margin:12px 0 16px;user-select:text}
+.text-modal-actions{display:flex;justify-content:flex-end;gap:8px}
 .text-item-time{font-size:11px;color:var(--text3);white-space:nowrap;padding-top:2px}
 .text-item-copy{opacity:0;transition:opacity .15s;flex-shrink:0}
 .text-item:hover .text-item-copy{opacity:1}
@@ -299,7 +355,49 @@ body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","Ping
 .empty{text-align:center;padding:32px 20px;color:var(--text3);font-size:14px}
 .empty-icon{font-size:40px;margin-bottom:8px;opacity:.5}
 .badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:20px;font-size:11px;font-weight:600;background:var(--primary-light);color:var(--primary)}
-@media(max-width:600px){.main{padding:16px 12px 80px}.card-body{padding:16px}.header{padding:12px 16px}.drop-zone{padding:28px 16px}.file-item{padding:10px 12px}}
+.badge-lock{background:#fef3c7;color:#b45309;margin-left:6px}
+.file-item.locked{border-color:#fcd34d;background:#fffdf5}
+.file-item.locked:hover{border-color:#f59e0b;background:#fef9e7}
+.btn-lock.active{background:#fef3c7;border-color:#f59e0b;color:#b45309}
+.btn:disabled{opacity:.4;cursor:not-allowed;pointer-events:none}
+.clickable-name{cursor:pointer}
+.clickable-name:hover{color:var(--primary);text-decoration:underline}
+.modal-box.preview-modal{max-width:980px;width:94%;max-height:90vh;padding:0;display:flex;flex-direction:column;text-align:left;overflow:hidden}
+.preview-head{padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--surface2)}
+.preview-title{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:8px;min-width:0}
+.preview-body{padding:20px;overflow:auto;flex:1;min-height:180px}
+.preview-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.preview-code{background:#0f172a;color:#e2e8f0;padding:16px;border-radius:10px;font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;font-size:13px;line-height:1.6;overflow:auto;max-height:66vh;white-space:pre-wrap;word-break:break-word;margin:0;user-select:text}
+.md-body{font-size:14px;line-height:1.75;color:var(--text);user-select:text}
+.md-body h1,.md-body h2,.md-body h3,.md-body h4{margin:16px 0 8px;font-weight:700;line-height:1.35}
+.md-body h1{font-size:22px;padding-bottom:6px;border-bottom:1px solid var(--border)}
+.md-body h2{font-size:18px;padding-bottom:4px;border-bottom:1px solid var(--border)}
+.md-body h3{font-size:16px}
+.md-body p{margin:8px 0}
+.md-body ul,.md-body ol{margin:8px 0;padding-left:24px}
+.md-body li{margin:4px 0}
+.md-body blockquote{margin:10px 0;padding:6px 14px;border-left:4px solid var(--primary);background:var(--surface2);color:var(--text2);border-radius:0 6px 6px 0}
+.md-body code{background:var(--surface2);border:1px solid var(--border);padding:1px 5px;border-radius:4px;font-family:"SFMono-Regular",Consolas,monospace;font-size:12.5px}
+.md-body pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;overflow:auto;margin:10px 0}
+.md-body pre code{background:transparent;border:none;padding:0;color:inherit;font-size:13px}
+.md-body table{width:100%;border-collapse:collapse;margin:10px 0;font-size:13px}
+.md-body th,.md-body td{border:1px solid var(--border);padding:6px 10px;text-align:left}
+.md-body th{background:var(--surface2);font-weight:600}
+.md-body hr{border:none;border-top:1px solid var(--border);margin:14px 0}
+.md-body a{color:var(--primary);text-decoration:underline}
+.zip-summary{display:flex;gap:16px;flex-wrap:wrap;padding:10px 14px;background:var(--surface2);border:1px solid var(--border);border-radius:10px;font-size:13px;color:var(--text2);margin-bottom:12px}
+.zip-filter{width:100%;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font-size:13px;margin-bottom:10px;outline:none}
+.zip-filter:focus{border-color:var(--primary)}
+.zip-table{width:100%;border-collapse:collapse;font-size:13px}
+.zip-table th,.zip-table td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left}
+.zip-table th{background:var(--surface2);font-weight:600;position:sticky;top:0}
+.zip-table tr:hover td{background:var(--surface2)}
+.csv-wrap{overflow:auto;max-height:66vh;border:1px solid var(--border);border-radius:8px}
+.csv-table{width:100%;border-collapse:collapse;font-size:12px}
+.csv-table th,.csv-table td{padding:6px 10px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);text-align:left;white-space:nowrap}
+.csv-table th{background:var(--surface2);font-weight:600;position:sticky;top:0}
+.audio-box{padding:28px 20px;background:var(--surface2);border:1px solid var(--border);border-radius:12px;text-align:center}
+@media(max-width:600px){.main{padding:16px 12px 80px}.card-body{padding:16px}.header{padding:12px 16px}.drop-zone{padding:28px 16px}.file-item{padding:10px 12px}.file-actions{flex-wrap:wrap}}
 </style>
 </head>
 <body>
@@ -350,6 +448,28 @@ body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","Ping
     <img id="qrImage" width="200" height="200" alt="QR">
     <div class="url-text" id="qrUrl" onclick="copyText(this.textContent)"></div>
     <button class="btn" onclick="closeQr()">关闭</button>
+  </div>
+</div>
+<div class="modal-mask" id="textModal" onclick="if(event.target===this)closeTextDetail()">
+  <div class="modal-box text-modal">
+    <h3>📄 文字详情</h3>
+    <div class="text-modal-content" id="textDetailContent"></div>
+    <div class="text-modal-actions">
+      <button class="btn" onclick="copyText(document.getElementById('textDetailContent').textContent)">📋 复制全文</button>
+      <button class="btn btn-primary" onclick="closeTextDetail()">关闭</button>
+    </div>
+  </div>
+</div>
+<div class="modal-mask" id="previewModal" onclick="if(event.target===this)closePreview()">
+  <div class="modal-box preview-modal">
+    <div class="preview-head">
+      <div class="preview-title" id="previewTitle">预览</div>
+      <div style="display:flex;gap:8px;flex-shrink:0">
+        <a class="btn btn-sm" id="previewDownloadBtn" href="#" download>⬇️ 下载</a>
+        <button class="btn btn-sm btn-primary" onclick="closePreview()">关闭</button>
+      </div>
+    </div>
+    <div class="preview-body" id="previewBody"></div>
   </div>
 </div>
 <div class="toast-container" id="toastContainer"></div>
@@ -794,16 +914,385 @@ function cancelTask(taskId) {
     isQueueProcessing = false;
     processQueue();
 }
-async function deleteFile(n){await fetch('/api/file/'+encodeURIComponent(n),{method:'DELETE'});toast('🗑️ 已删除 '+n);await refreshFiles()}
-async function clearAll(){if(!confirm('确认清空所有文件和文字历史？'))return;await fetch('/api/files',{method:'DELETE'});await fetch('/api/text',{method:'DELETE'});toast('🗑️ 已清空');await refreshFiles()}
+function jsArg(s){return JSON.stringify(String(s)).replace(/</g,'\\u003c')}
+async function deleteFile(n){
+    const r=await fetch('/api/file/'+encodeURIComponent(n),{method:'DELETE'});
+    if(!r.ok){
+        const d=await r.json().catch(()=>({}));
+        toast('❌ '+(d.detail||'删除失败'),'error');
+        return;
+    }
+    toast('🗑️ 已删除 '+n);
+    await refreshFiles();
+}
+async function toggleLock(n){
+    const r=await fetch('/api/file/'+encodeURIComponent(n)+'/lock',{method:'POST'});
+    if(!r.ok){
+        const d=await r.json().catch(()=>({}));
+        toast('❌ '+(d.detail||'操作失败'),'error');
+        return;
+    }
+    const d=await r.json();
+    const item=files.find(x=>x.name===n);
+    if(item) item.locked=d.locked;
+    renderFiles();
+    toast(d.locked ? '🔒 已锁定 '+n+'（不会被自动清理或删除）' : '🔓 已解锁 '+n, 'success');
+}
+async function clearAll(){
+    if(!confirm('确认清空所有未锁定的文件和文字历史？（已锁定的文件会保留）'))return;
+    const r=await fetch('/api/files',{method:'DELETE'});
+    await fetch('/api/text',{method:'DELETE'});
+    const d=await r.json().catch(()=>({}));
+    if(d.skippedLockedCount>0){
+        toast(`🗑️ 已清空 ${d.deletedCount} 个文件，保留 ${d.skippedLockedCount} 个锁定文件`,'success');
+    }else{
+        toast('🗑️ 已清空');
+    }
+    await refreshFiles();
+}
 async function sendText(){const el=document.getElementById('textInput');const t=el.value.trim();if(!t)return;const f=new FormData();f.append('text',t);await fetch('/api/text',{method:'POST',body:f});el.value='';toast('✅ 文字已发送','success');await refreshFiles()}
 async function clearText(){await fetch('/api/text',{method:'DELETE'});toast('🗑️ 历史已清空');await refreshFiles()}
 async function showQrCode(){const r=await fetch('/api/qrcode');const d=await r.json();document.getElementById('qrImage').src=d.dataUrl;document.getElementById('qrUrl').textContent=d.url;document.getElementById('qrModal').classList.add('open')}
 function closeQr(){document.getElementById('qrModal').classList.remove('open')}
-function renderFiles(){const el=document.getElementById('fileList');document.getElementById('fileCount').textContent=files.length;if(!files.length){el.innerHTML='<div class="empty"><div class="empty-icon">📭</div><div>暂无文件</div></div>';return}el.innerHTML=files.map(f=>`<div class="file-item">${f.isImage?`<img class="file-thumb" src="/api/thumbnail/${encodeURIComponent(f.name)}" alt="" onerror="this.outerHTML='<span class=file-icon>${f.icon}</span>'">`:`<span class="file-icon">${f.icon}</span>`}<div class="file-info"><div class="file-name" title="${f.name}">${f.name}</div><div class="file-meta">${f.sizeText} · ${timeAgo(f.modified)}</div></div><div class="file-actions"><a class="btn btn-sm" href="${f.url}" download>⬇️ 下载</a><button class="btn btn-sm btn-ghost btn-danger" onclick="deleteFile('${f.name.replace(/'/g,"\\'")}')">✕</button></div></div>`).join('')}
-function renderTextHistory(){const el=document.getElementById('textHistory');document.getElementById('textCount').textContent=textHistory.length;if(!textHistory.length){el.innerHTML='<div class="empty"><div class="empty-icon">📝</div><div>暂无记录</div></div>';return}el.innerHTML=[...textHistory].reverse().map(t=>`<div class="text-item" onclick="copyText(\`${t.text.replace(/`/g,'\\`').replace(/\\/g,'\\\\')}\`)"><div class="text-item-content">${esc(t.text)}</div><div class="text-item-time">${timeAgo(t.time)}</div><span class="text-item-copy">📋</span></div>`).join('')}
+function renderFiles(){
+    const el=document.getElementById('fileList');
+    document.getElementById('fileCount').textContent=files.length;
+    if(!files.length){el.innerHTML='<div class="empty"><div class="empty-icon">📭</div><div>暂无文件</div></div>';return}
+    el.innerHTML=files.map(f=>{
+        const arg=jsArg(f.name).replace(/"/g,'&quot;');
+        const canPreview=!!f.previewType;
+        const lockBadge=f.locked?'<span class="badge badge-lock" title="已锁定，不会被自动删除">🔒 已锁定</span>':'';
+        const thumb=f.isImage
+            ?`<img class="file-thumb ${canPreview?'clickable-name':''}" src="/api/thumbnail/${encodeURIComponent(f.name)}" alt="" onclick="openPreview(${arg})" onerror="this.outerHTML='<span class=file-icon>${f.icon}</span>'">`
+            :`<span class="file-icon">${f.icon}</span>`;
+        const previewBtn=canPreview?`<button class="btn btn-sm" onclick="openPreview(${arg})">👁️ 预览</button>`:'';
+        const lockBtn=`<button class="btn btn-sm btn-lock ${f.locked?'active':''}" onclick="toggleLock(${arg})" title="${f.locked?'点击解锁':'点击锁定，防止自动/误删除'}">${f.locked?'🔓 解锁':'🔒 锁定'}</button>`;
+        const delBtn=`<button class="btn btn-sm btn-ghost btn-danger" ${f.locked?'disabled title="已锁定，请先解锁"':''} onclick="deleteFile(${arg})">✕</button>`;
+        return `<div class="file-item ${f.locked?'locked':''}">${thumb}<div class="file-info"><div class="file-name ${canPreview?'clickable-name':''}" title="${esc(f.name)}" ${canPreview?`onclick="openPreview(${arg})"`:''}>${esc(f.name)}${lockBadge}</div><div class="file-meta">${f.sizeText} · ${timeAgo(f.modified)}</div></div><div class="file-actions">${previewBtn}${lockBtn}<a class="btn btn-sm" href="${f.url}" download>⬇️ 下载</a>${delBtn}</div></div>`;
+    }).join('');
+}
+
+let currentZipState = null;
+let currentPreviewText = '';
+let currentPreviewMode = 'rendered';
+
+function closePreview(){
+    const m=document.getElementById('previewModal');
+    const b=document.getElementById('previewBody');
+    b.querySelectorAll('video,audio').forEach(el=>{try{el.pause();el.removeAttribute('src');el.load()}catch(e){}});
+    b.innerHTML='';
+    currentZipState=null;
+    currentPreviewText='';
+    m.classList.remove('open');
+}
+
+function renderMarkdown(md){
+    let s = esc(String(md||'').replace(/\r\n/g,'\n'));
+    const codeBlocks = [];
+    s = s.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        const idx = codeBlocks.length;
+        codeBlocks.push(`<pre><code>${code.replace(/\n$/,'')}</code></pre>`);
+        return `\n@@CODEBLOCK_${idx}@@\n`;
+    });
+    const lines = s.split('\n');
+    const out = [];
+    let inUl = false, inOl = false, inTable = false;
+    const closeLists = () => {
+        if(inUl){out.push('</ul>');inUl=false;}
+        if(inOl){out.push('</ol>');inOl=false;}
+        if(inTable){out.push('</tbody></table>');inTable=false;}
+    };
+    const inline = (t) => t
+        .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
+        .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+
+    for(let i=0;i<lines.length;i++){
+        const line = lines[i];
+        const cbMatch = line.trim().match(/^@@CODEBLOCK_(\d+)@@$/);
+        if(cbMatch){
+            closeLists();
+            out.push(codeBlocks[Number(cbMatch[1])]);
+            continue;
+        }
+        if(/^\s*([-*_])\1{2,}\s*$/.test(line)){
+            closeLists();out.push('<hr>');continue;
+        }
+        const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+        if(hMatch){
+            closeLists();
+            const lvl = hMatch[1].length;
+            out.push(`<h${lvl}>${inline(hMatch[2])}</h${lvl}>`);
+            continue;
+        }
+        const bqMatch = line.match(/^&gt;\s?(.*)$/);
+        if(bqMatch){
+            closeLists();
+            out.push(`<blockquote>${inline(bqMatch[1])}</blockquote>`);
+            continue;
+        }
+        if(line.includes('|') && i+1<lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i+1])){
+            closeLists();
+            const parseRow = r => r.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim());
+            const headers = parseRow(line);
+            out.push('<table><thead><tr>'+headers.map(h=>`<th>${inline(h)}</th>`).join('')+'</tr></thead><tbody>');
+            inTable = true;
+            i++;
+            continue;
+        }
+        if(inTable){
+            if(line.includes('|') && line.trim()!==''){
+                const cells = line.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim());
+                out.push('<tr>'+cells.map(c=>`<td>${inline(c)}</td>`).join('')+'</tr>');
+                continue;
+            }else{
+                out.push('</tbody></table>');inTable=false;
+            }
+        }
+        const ulMatch = line.match(/^\s*[-*+]\s+(.+)$/);
+        if(ulMatch){
+            if(inOl){out.push('</ol>');inOl=false;}
+            if(!inUl){out.push('<ul>');inUl=true;}
+            out.push(`<li>${inline(ulMatch[1])}</li>`);
+            continue;
+        }
+        const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+        if(olMatch){
+            if(inUl){out.push('</ul>');inUl=false;}
+            if(!inOl){out.push('<ol>');inOl=true;}
+            out.push(`<li>${inline(olMatch[1])}</li>`);
+            continue;
+        }
+        closeLists();
+        if(line.trim()===''){
+            continue;
+        }
+        out.push(`<p>${inline(line)}</p>`);
+    }
+    closeLists();
+    return out.join('\n');
+}
+
+function parseCsvRows(text){
+    const rows = [];
+    let row = [], cell = '', inQuotes = false;
+    const s = String(text||'').replace(/\r\n/g,'\n');
+    for(let i=0;i<s.length;i++){
+        const ch = s[i];
+        if(inQuotes){
+            if(ch==='"' && s[i+1]==='"'){ cell+='"'; i++; }
+            else if(ch==='"'){ inQuotes=false; }
+            else { cell+=ch; }
+        }else{
+            if(ch==='"'){ inQuotes=true; }
+            else if(ch===','){ row.push(cell); cell=''; }
+            else if(ch==='\n'){ row.push(cell); rows.push(row); row=[]; cell=''; }
+            else { cell+=ch; }
+        }
+    }
+    if(cell.length>0 || row.length>0){ row.push(cell); rows.push(row); }
+    return rows.filter(r=>r.some(c=>c.trim()!==''));
+}
+
+function renderTextPreviewBody(data, backBtnHtml=''){
+    const body = document.getElementById('previewBody');
+    currentPreviewText = data.content || '';
+    const truncBanner = data.truncated ? `<span class="badge" style="background:#fef3c7;color:#92400e">⚠️ 文件较大，仅显示前 2MB</span>` : '';
+    if(data.previewType === 'markdown'){
+        currentPreviewMode = 'rendered';
+        body.innerHTML = `
+            <div class="preview-toolbar">
+                <div style="display:flex;gap:6px;align-items:center">
+                    ${backBtnHtml}
+                    <button class="btn btn-sm btn-primary" id="mdTabRender" onclick="switchMdMode('rendered')">📖 渲染预览</button>
+                    <button class="btn btn-sm" id="mdTabRaw" onclick="switchMdMode('raw')">📝 源码</button>
+                    ${truncBanner}
+                </div>
+                <button class="btn btn-sm" onclick="copyText(currentPreviewText)">📋 复制内容</button>
+            </div>
+            <div id="mdPreviewContent" class="md-body">${renderMarkdown(currentPreviewText)}</div>`;
+        return;
+    }
+    if(data.previewType === 'csv'){
+        const rows = parseCsvRows(currentPreviewText);
+        const maxRows = 500;
+        const shown = rows.slice(0, maxRows);
+        let tableHtml = '<div class="empty">空 CSV 文件</div>';
+        if(shown.length > 0){
+            const head = shown[0];
+            const rest = shown.slice(1);
+            tableHtml = `<div class="csv-wrap"><table class="csv-table"><thead><tr>${head.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rest.map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+        }
+        body.innerHTML = `
+            <div class="preview-toolbar">
+                <div style="display:flex;gap:6px;align-items:center">
+                    ${backBtnHtml}
+                    <span class="badge">共 ${rows.length} 行${rows.length>maxRows?'（仅显示前 500 行）':''}</span>
+                    ${truncBanner}
+                </div>
+                <button class="btn btn-sm" onclick="copyText(currentPreviewText)">📋 复制内容</button>
+            </div>
+            ${tableHtml}`;
+        return;
+    }
+    let displayText = currentPreviewText;
+    if(data.previewType === 'json'){
+        try{ displayText = JSON.stringify(JSON.parse(currentPreviewText), null, 2); currentPreviewText = displayText; }catch(e){}
+    }
+    body.innerHTML = `
+        <div class="preview-toolbar">
+            <div style="display:flex;gap:6px;align-items:center">${backBtnHtml}${truncBanner}</div>
+            <button class="btn btn-sm" onclick="copyText(currentPreviewText)">📋 复制内容</button>
+        </div>
+        <pre class="preview-code"><code>${esc(displayText)}</code></pre>`;
+}
+
+function switchMdMode(mode){
+    const el = document.getElementById('mdPreviewContent');
+    const b1 = document.getElementById('mdTabRender');
+    const b2 = document.getElementById('mdTabRaw');
+    if(!el) return;
+    if(mode==='rendered'){
+        el.className='md-body';
+        el.innerHTML=renderMarkdown(currentPreviewText);
+        b1.classList.add('btn-primary'); b2.classList.remove('btn-primary');
+    }else{
+        el.className='';
+        el.innerHTML=`<pre class="preview-code"><code>${esc(currentPreviewText)}</code></pre>`;
+        b2.classList.add('btn-primary'); b1.classList.remove('btn-primary');
+    }
+}
+
+function renderZipView(filterText=''){
+    if(!currentZipState) return;
+    const body = document.getElementById('previewBody');
+    const z = currentZipState;
+    const q = filterText.trim().toLowerCase();
+    const list = q ? z.entries.filter(e => e.name.toLowerCase().includes(q)) : z.entries;
+    const rowsHtml = list.map(e => {
+        const icon = e.isDir ? '📁' : fileIcon(e.name);
+        const canSubPreview = !e.isDir && e.previewType && ['text','markdown','json','csv','image'].includes(e.previewType);
+        const action = canSubPreview
+            ? `<button class="btn btn-sm" onclick="openZipEntry(${jsArg(z.name).replace(/"/g,'&quot;')},${jsArg(e.rawName).replace(/"/g,'&quot;')},${jsArg(e.previewType).replace(/"/g,'&quot;')})">👁️ 查看</button>`
+            : '';
+        return `<tr>
+            <td style="word-break:break-all">${icon} ${esc(e.name)}</td>
+            <td style="white-space:nowrap;color:var(--text2)">${e.isDir?'-':e.sizeText}</td>
+            <td style="white-space:nowrap;color:var(--text3)">${e.modified}</td>
+            <td style="white-space:nowrap">${action}</td>
+        </tr>`;
+    }).join('');
+    body.innerHTML = `
+        <div class="zip-summary">
+            <span>📦 文件: <strong>${z.totalFiles}</strong></span>
+            <span>📁 目录: <strong>${z.totalDirs}</strong></span>
+            <span>📏 解压后: <strong>${z.totalSizeText}</strong></span>
+            <span>🗜️ 压缩后: <strong>${z.totalCompressText}</strong></span>
+            ${z.truncated?'<span class="badge" style="background:#fef3c7;color:#92400e">仅显示前 2000 项</span>':''}
+        </div>
+        <input class="zip-filter" id="zipFilterInput" type="text" value="${esc(filterText)}" placeholder="🔍 搜索压缩包内的文件名..." oninput="filterZipEntries(this.value)">
+        <div style="overflow:auto;max-height:56vh;border:1px solid var(--border);border-radius:8px">
+            <table class="zip-table">
+                <thead><tr><th>路径</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead>
+                <tbody id="zipTableBody">${rowsHtml || '<tr><td colspan="4" style="text-align:center;color:var(--text3);padding:20px">无匹配项</td></tr>'}</tbody>
+            </table>
+        </div>`;
+}
+
+function filterZipEntries(val){
+    if(!currentZipState) return;
+    const z = currentZipState;
+    const q = val.trim().toLowerCase();
+    const list = q ? z.entries.filter(e => e.name.toLowerCase().includes(q)) : z.entries;
+    const tbody = document.getElementById('zipTableBody');
+    if(!tbody) return;
+    tbody.innerHTML = list.map(e => {
+        const icon = e.isDir ? '📁' : fileIcon(e.name);
+        const canSubPreview = !e.isDir && e.previewType && ['text','markdown','json','csv','image'].includes(e.previewType);
+        const action = canSubPreview
+            ? `<button class="btn btn-sm" onclick="openZipEntry(${jsArg(z.name).replace(/"/g,'&quot;')},${jsArg(e.rawName).replace(/"/g,'&quot;')},${jsArg(e.previewType).replace(/"/g,'&quot;')})">👁️ 查看</button>`
+            : '';
+        return `<tr>
+            <td style="word-break:break-all">${icon} ${esc(e.name)}</td>
+            <td style="white-space:nowrap;color:var(--text2)">${e.isDir?'-':e.sizeText}</td>
+            <td style="white-space:nowrap;color:var(--text3)">${e.modified}</td>
+            <td style="white-space:nowrap">${action}</td>
+        </tr>`;
+    }).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--text3);padding:20px">无匹配项</td></tr>';
+}
+
+async function openZipEntry(zipName, rawPath, previewType){
+    const body = document.getElementById('previewBody');
+    const backBtn = `<button class="btn btn-sm" onclick="renderZipView()">← 返回压缩包列表</button>`;
+    if(previewType === 'image'){
+        const imgUrl = `/api/preview/zip/${encodeURIComponent(zipName)}/entry?path=${encodeURIComponent(rawPath)}&raw=1`;
+        body.innerHTML = `<div class="preview-toolbar">${backBtn}<span style="font-size:13px;color:var(--text2)">${esc(rawPath)}</span></div><div style="text-align:center"><img src="${imgUrl}" style="max-width:100%;max-height:66vh;object-fit:contain;border-radius:8px"></div>`;
+        return;
+    }
+    body.innerHTML = '<div class="empty">⏳ 正在读取压缩包内文件...</div>';
+    try{
+        const r = await fetch(`/api/preview/zip/${encodeURIComponent(zipName)}/entry?path=${encodeURIComponent(rawPath)}`);
+        if(!r.ok){
+            const d = await r.json().catch(()=>({}));
+            throw new Error(d.detail || '读取失败');
+        }
+        const data = await r.json();
+        renderTextPreviewBody(data, backBtn);
+    }catch(err){
+        body.innerHTML = `<div class="preview-toolbar">${backBtn}</div><div class="empty">❌ ${esc(err.message)}</div>`;
+    }
+}
+
+async function openPreview(name){
+    const f = files.find(x => x.name === name);
+    if(!f || !f.previewType){ toast('该文件类型暂不支持在线预览','error'); return; }
+    const modal = document.getElementById('previewModal');
+    const title = document.getElementById('previewTitle');
+    const body = document.getElementById('previewBody');
+    const dl = document.getElementById('previewDownloadBtn');
+    title.innerHTML = `<span>${f.icon}</span><span style="overflow:hidden;text-overflow:ellipsis">${esc(f.name)}</span><span class="badge">${f.sizeText}</span>`;
+    dl.href = f.url;
+    dl.setAttribute('download', f.name);
+    body.innerHTML = '<div class="empty">⏳ 正在加载预览...</div>';
+    modal.classList.add('open');
+
+    const rawUrl = `/api/preview/raw/${encodeURIComponent(f.name)}`;
+    try{
+        if(f.previewType === 'image'){
+            body.innerHTML = `<div style="text-align:center"><img src="${rawUrl}" alt="${esc(f.name)}" style="max-width:100%;max-height:72vh;object-fit:contain;border-radius:8px"></div>`;
+        }else if(f.previewType === 'video'){
+            body.innerHTML = `<video controls autoplay playsinline style="width:100%;max-height:72vh;border-radius:8px;background:#000" src="${rawUrl}">您的浏览器不支持该视频格式，请点击右上角下载查看</video>`;
+        }else if(f.previewType === 'audio'){
+            body.innerHTML = `<div class="audio-box"><div style="font-size:48px;margin-bottom:10px">🎵</div><div style="font-weight:600;margin-bottom:16px;word-break:break-all">${esc(f.name)}</div><audio controls autoplay style="width:100%" src="${rawUrl}"></audio></div>`;
+        }else if(f.previewType === 'pdf'){
+            body.innerHTML = `<iframe src="${rawUrl}" style="width:100%;height:72vh;border:1px solid var(--border);border-radius:8px"></iframe>`;
+        }else if(f.previewType === 'zip'){
+            const r = await fetch(`/api/preview/zip/${encodeURIComponent(f.name)}`);
+            if(!r.ok){ const d=await r.json().catch(()=>({})); throw new Error(d.detail||'读取压缩包失败'); }
+            currentZipState = await r.json();
+            renderZipView();
+        }else{
+            const r = await fetch(`/api/preview/text/${encodeURIComponent(f.name)}`);
+            if(!r.ok){ const d=await r.json().catch(()=>({})); throw new Error(d.detail||'读取文件失败'); }
+            const data = await r.json();
+            renderTextPreviewBody(data);
+        }
+    }catch(err){
+        body.innerHTML = `<div class="empty">❌ ${esc(err.message || '预览加载失败')}</div>`;
+    }
+}
+document.addEventListener('keydown', e => {
+    if(e.key === 'Escape'){
+        closePreview(); closeTextDetail(); closeQr();
+    }
+});
+function renderTextHistory(){const el=document.getElementById('textHistory');document.getElementById('textCount').textContent=textHistory.length;if(!textHistory.length){el.innerHTML='<div class="empty"><div class="empty-icon">📝</div><div>暂无记录</div></div>';return}el.innerHTML=[...textHistory].reverse().map((t,i)=>`<div class="text-item" onclick="showTextDetail(${i})"><div class="text-item-content">${esc(t.text)}</div><div class="text-item-time">${timeAgo(t.time)}</div><div class="text-item-copy">查看</div></div>`).join('')}
+function showTextDetail(i){const t=[...textHistory].reverse()[i];if(!t)return;document.getElementById('textDetailContent').textContent=t.text;document.getElementById('textModal').classList.add('open')}
+function closeTextDetail(){document.getElementById('textModal').classList.remove('open')}
 function setupDragDrop(){const z=document.getElementById('dropZone'),b=document.body;let dragCounter=0;b.addEventListener('dragover',ev=>ev.preventDefault());b.addEventListener('dragenter',ev=>ev.preventDefault());z.addEventListener('dragenter',e=>{e.preventDefault();e.stopPropagation();dragCounter++;z.classList.add('drag-over')});z.addEventListener('dragover',e=>{e.preventDefault();e.stopPropagation()});z.addEventListener('dragleave',e=>{e.stopPropagation();dragCounter--;if(dragCounter<=0){dragCounter=0;z.classList.remove('drag-over')}});z.addEventListener('drop',e=>{e.preventDefault();e.stopPropagation();dragCounter=0;z.classList.remove('drag-over');handleFiles(e.dataTransfer.files)})}
-function connectWs(){const p=location.protocol==='https:'?'wss':'ws';const ws=new WebSocket(`${p}://${location.host}/ws`);ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.type==='file_added'){files.unshift(m.file);renderFiles()}else if(m.type==='file_removed'){files=files.filter(f=>f.name!==m.name);renderFiles()}else if(m.type==='files_cleared'){files=[];renderFiles()}else if(m.type==='text_added'){textHistory.push({text:m.text,time:m.time});renderTextHistory()}else if(m.type==='text_cleared'){textHistory=[];renderTextHistory()}};ws.onclose=()=>setTimeout(connectWs,2000);ws.onerror=()=>ws.close()}
+function connectWs(){const p=location.protocol==='https:'?'wss':'ws';const ws=new WebSocket(`${p}://${location.host}/ws`);ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.type==='file_added'){files.unshift(m.file);renderFiles()}else if(m.type==='file_removed'){files=files.filter(f=>f.name!==m.name);renderFiles()}else if(m.type==='file_lock_changed'){const item=files.find(f=>f.name===m.name);if(item){item.locked=m.locked;renderFiles()}}else if(m.type==='files_cleared'){if(m.keptLocked){refreshFiles()}else{files=[];renderFiles()}}else if(m.type==='text_added'){textHistory.push({text:m.text,time:m.time});renderTextHistory()}else if(m.type==='text_cleared'){textHistory=[];renderTextHistory()}};ws.onclose=()=>setTimeout(connectWs,2000);ws.onerror=()=>ws.close()}
 function copyText(t){if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(()=>toast('📋 已复制','success')).catch(()=>fallbackCopy(t))}else{fallbackCopy(t)}}function fallbackCopy(t){const a=document.createElement('textarea');a.value=t;a.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(a);a.focus();a.select();try{document.execCommand('copy');toast('📋 已复制','success')}catch(e){prompt('复制失败，请手动复制：',t)}document.body.removeChild(a)}
 function toast(m,t=''){const c=document.getElementById('toastContainer'),e=document.createElement('div');e.className='toast '+t;e.textContent=m;c.appendChild(e);setTimeout(()=>e.remove(),3000)}
 function timeAgo(d){const s=Math.floor((new Date()-new Date(d))/1000);if(s<60)return'刚刚';if(s<3600)return Math.floor(s/60)+' 分钟前';if(s<86400)return Math.floor(s/3600)+' 小时前';return new Date(d).toLocaleDateString('zh-CN')}
@@ -821,14 +1310,25 @@ async def index():
 
 @app.get("/api/info", tags=["系统"], summary="服务器状态与完整信息")
 async def server_info():
+    cleanup_expired()
+    locked = load_locked_files()
     files, total = [], 0
     for f in sorted(UPLOAD_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
         if f.is_file() and not f.name.startswith("part_"):
             s = f.stat()
-            files.append({"name":f.name,"size":s.st_size,"sizeText":format_size(s.st_size),"icon":file_icon(f.name),"isImage":is_image(f.name),"modified":datetime.fromtimestamp(s.st_mtime).isoformat(),"url":f"/download/{f.name}"})
+            files.append({
+                "name": f.name,
+                "size": s.st_size,
+                "sizeText": format_size(s.st_size),
+                "icon": file_icon(f.name),
+                "isImage": is_image(f.name),
+                "previewType": get_preview_type(f.name),
+                "locked": f.name in locked,
+                "modified": datetime.fromtimestamp(s.st_mtime).isoformat(),
+                "url": f"/download/{f.name}",
+            })
             total += s.st_size
-    cleanup_expired()
-    return {"ip":get_local_ip(),"files":files,"fileCount":len(files),"totalSize":format_size(total),"textHistory":load_history()}
+    return {"ip":get_local_ip(),"files":files,"fileCount":len(files),"totalSize":format_size(total),"expireHours":FILE_EXPIRE_HOURS,"textHistory":load_history()}
 
 @app.get("/api/status", tags=["系统"], summary="健康检查")
 async def health_check():
@@ -852,10 +1352,15 @@ Base: {b} | Docs: {b}/docs | Health: {b}/api/status
 
 ## 文件
 curl -X POST {b}/api/upload -F "file=@x.txt"     # 上传
-curl {b}/api/info                                    # 列出文件
+curl {b}/api/info                                    # 列出文件 (含 locked/previewType)
 curl -O {b}/download/filename                        # 下载
-curl -X DELETE {b}/api/file/filename                 # 删除
-curl -X DELETE {b}/api/files                         # 清空
+curl {b}/api/preview/raw/filename                    # 在线预览原始流(支持Range)
+curl {b}/api/preview/text/filename                   # 在线预览文本/MD/JSON/CSV
+curl {b}/api/preview/zip/filename                    # 查看ZIP压缩包目录
+curl "{b}/api/preview/zip/filename/entry?path=a.txt" # 预览ZIP内单个文件
+curl -X POST {b}/api/file/filename/lock -H "Content-Type: application/json" -d '{{"locked":true}}'  # 锁定/解锁文件(防自动/误删)
+curl -X DELETE {b}/api/file/filename                 # 删除(已锁定返回403)
+curl -X DELETE {b}/api/files                         # 清空未锁定文件(保留锁定文件)
 
 ## 文字
 curl -X POST {b}/api/text/json -H "Content-Type: application/json" -d '{{"text":"hello"}}'  # 发文字(AI推荐)
@@ -937,6 +1442,8 @@ async def upload_file(
         "sizeText": format_size(size),
         "icon": file_icon(dest.name),
         "isImage": is_image(dest.name),
+        "previewType": get_preview_type(dest.name),
+        "locked": False,
         "modified": datetime.now().isoformat(),
         "url": f"/download/{dest.name}"
     }
@@ -957,22 +1464,186 @@ async def thumbnail(filename: str):
         raise HTTPException(404, "缩略图不存在")
     return FileResponse(fp, headers={"X-Content-Type-Options": "nosniff"})
 
+@app.get("/api/preview/raw/{filename}", tags=["文件"], summary="在线预览原始文件流(支持Range)")
+async def preview_raw(filename: str):
+    fp = get_safe_filepath(filename)
+    if not fp or not fp.exists():
+        raise HTTPException(404, "文件不存在")
+    ext = fp.suffix.lower()
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if ext in {".html", ".htm"}:
+        return FileResponse(fp, media_type="text/plain; charset=utf-8", content_disposition_type="inline", headers=headers)
+    return FileResponse(fp, content_disposition_type="inline", headers=headers)
+
+def _decode_text_bytes(raw: bytes) -> str:
+    for enc in ("utf-8", "gb18030", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+def _decode_zip_filename(info: zipfile.ZipInfo) -> str:
+    if info.flag_bits & 0x800:
+        return info.filename
+    try:
+        return info.filename.encode("cp437").decode("gbk")
+    except Exception:
+        return info.filename
+
+@app.get("/api/preview/text/{filename}", tags=["文件"], summary="在线预览文本/Markdown/JSON/CSV")
+async def preview_text(filename: str):
+    fp = get_safe_filepath(filename)
+    if not fp or not fp.exists():
+        raise HTTPException(404, "文件不存在")
+    total_size = fp.stat().st_size
+    async with aiofiles.open(fp, "rb") as f:
+        raw = await f.read(MAX_PREVIEW_BYTES)
+    return {
+        "name": fp.name,
+        "size": total_size,
+        "truncated": total_size > MAX_PREVIEW_BYTES,
+        "previewType": get_preview_type(fp.name) or "text",
+        "content": _decode_text_bytes(raw),
+    }
+
+@app.get("/api/preview/zip/{filename}", tags=["文件"], summary="在线查看ZIP压缩包目录")
+async def preview_zip(filename: str):
+    fp = get_safe_filepath(filename)
+    if not fp or not fp.exists():
+        raise HTTPException(404, "文件不存在")
+    if fp.suffix.lower() != ".zip" or not zipfile.is_zipfile(fp):
+        raise HTTPException(400, "不是有效的 ZIP 压缩包")
+    def read_zip():
+        entries = []
+        total_files = 0
+        total_dirs = 0
+        total_size = 0
+        total_compress = 0
+        max_entries = 2000
+        with zipfile.ZipFile(fp, "r") as zf:
+            infos = zf.infolist()
+            for idx, info in enumerate(infos):
+                is_dir = info.is_dir()
+                if is_dir:
+                    total_dirs += 1
+                else:
+                    total_files += 1
+                    total_size += info.file_size
+                    total_compress += info.compress_size
+                if idx < max_entries:
+                    dt = info.date_time
+                    mod_str = f"{dt[0]:04d}-{dt[1]:02d}-{dt[2]:02d} {dt[3]:02d}:{dt[4]:02d}"
+                    name = _decode_zip_filename(info)
+                    entries.append({
+                        "name": name,
+                        "rawName": info.filename,
+                        "isDir": is_dir,
+                        "size": info.file_size,
+                        "sizeText": format_size(info.file_size),
+                        "compressSize": info.compress_size,
+                        "modified": mod_str,
+                        "previewType": None if is_dir else get_preview_type(name),
+                    })
+            return {
+                "name": fp.name,
+                "entries": entries,
+                "totalFiles": total_files,
+                "totalDirs": total_dirs,
+                "totalSize": total_size,
+                "totalSizeText": format_size(total_size),
+                "totalCompressSize": total_compress,
+                "totalCompressText": format_size(total_compress),
+                "truncated": len(infos) > max_entries,
+            }
+    try:
+        return await asyncio.to_thread(read_zip)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, f"读取 ZIP 失败: {str(e)}")
+
+@app.get("/api/preview/zip/{filename}/entry", tags=["文件"], summary="在线预览ZIP压缩包内单个文件")
+async def preview_zip_entry(filename: str, path: str = Query(...), raw: int = Query(0)):
+    fp = get_safe_filepath(filename)
+    if not fp or not fp.exists():
+        raise HTTPException(404, "文件不存在")
+    if fp.suffix.lower() != ".zip" or not zipfile.is_zipfile(fp):
+        raise HTTPException(400, "不是有效的 ZIP 压缩包")
+    def read_entry():
+        with zipfile.ZipFile(fp, "r") as zf:
+            target_info = None
+            for info in zf.infolist():
+                if info.filename == path or _decode_zip_filename(info) == path:
+                    target_info = info
+                    break
+            if not target_info:
+                raise HTTPException(404, "压缩包内未找到该文件")
+            if target_info.is_dir():
+                raise HTTPException(400, "不支持预览文件夹")
+            if target_info.file_size > MAX_ZIP_ENTRY_PREVIEW_BYTES:
+                raise HTTPException(413, "压缩包内单文件超过 10MB，请下载后查看")
+            data = zf.read(target_info.filename)
+            decoded_name = _decode_zip_filename(target_info)
+            return decoded_name, data
+    decoded_name, data = await asyncio.to_thread(read_entry)
+    if raw:
+        mime, _ = mimetypes.guess_type(decoded_name)
+        if not mime or mime == "text/html":
+            mime = "application/octet-stream"
+        return Response(content=data, media_type=mime, headers={"X-Content-Type-Options": "nosniff"})
+    truncated = len(data) > MAX_PREVIEW_BYTES
+    return {
+        "name": decoded_name,
+        "size": len(data),
+        "truncated": truncated,
+        "previewType": get_preview_type(decoded_name) or "text",
+        "content": _decode_text_bytes(data[:MAX_PREVIEW_BYTES]),
+    }
+
+@app.post("/api/file/{filename}/lock", tags=["文件"], summary="锁定或解锁文件（防止自动/误删除）")
+async def toggle_file_lock(filename: str, body: Optional[dict] = Body(None)):
+    fp = get_safe_filepath(filename)
+    if not fp or not fp.exists():
+        raise HTTPException(404, "文件不存在")
+    locked = load_locked_files()
+    if body is not None and "locked" in body and body["locked"] is not None:
+        new_state = bool(body["locked"])
+    else:
+        new_state = fp.name not in locked
+    if new_state:
+        locked.add(fp.name)
+    else:
+        locked.discard(fp.name)
+    save_locked_files(locked)
+    await broadcast_ws({"type": "file_lock_changed", "name": fp.name, "locked": new_state})
+    return {"ok": True, "name": fp.name, "locked": new_state}
+
 @app.delete("/api/file/{filename}", tags=["文件"], summary="删除指定文件")
 async def delete_file(filename: str):
     fp = get_safe_filepath(filename)
     if fp and fp.exists():
+        if fp.name in load_locked_files():
+            raise HTTPException(403, "文件已锁定，无法删除，请先解锁")
         fp.unlink()
         await broadcast_ws({"type": "file_removed", "name": fp.name})
         return {"ok": True, "deleted": fp.name}
     raise HTTPException(404, "文件不存在")
 
-@app.delete("/api/files", tags=["文件"], summary="清空所有文件")
+@app.delete("/api/files", tags=["文件"], summary="清空未锁定的文件")
 async def clear_files():
+    locked = load_locked_files()
     n = 0
+    skipped = 0
     for f in UPLOAD_DIR.iterdir():
-        if f.is_file(): f.unlink(); n += 1
-    await broadcast_ws({"type":"files_cleared"})
-    return {"ok":True,"deletedCount":n}
+        if f.is_file():
+            if f.name in locked:
+                skipped += 1
+                continue
+            f.unlink()
+            n += 1
+    await broadcast_ws({"type": "files_cleared", "keptLocked": skipped > 0})
+    return {"ok": True, "deletedCount": n, "skippedLockedCount": skipped}
 
 @app.post("/api/text", tags=["文字"], summary="发送文字（表单）")
 async def add_text(text: str = Form(...)):

@@ -12,6 +12,8 @@ const multer = require('multer');
 const QRCode = require('qrcode');
 const path = require('path');
 const fs = require('fs');
+const zlib = require('zlib');
+const mime = require('mime-types');
 const dgram = require('dgram');
 const { URL } = require('url');
 
@@ -19,8 +21,11 @@ const { URL } = require('url');
 const BASE_DIR = __dirname;
 const UPLOAD_DIR = path.join(BASE_DIR, 'uploads');
 const HISTORY_FILE = path.join(BASE_DIR, 'history.json');
+const LOCKED_FILE = path.join(BASE_DIR, 'locked_files.json');
 const MAX_HISTORY = 50;
 const FILE_EXPIRE_HOURS = 24;
+const MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
+const MAX_ZIP_ENTRY_PREVIEW_BYTES = 10 * 1024 * 1024;
 
 // 确保 uploads 目录存在
 if (!fs.existsSync(UPLOAD_DIR)) {
@@ -73,31 +78,77 @@ function formatSize(size) {
   return `${size.toFixed(1)} TB`;
 }
 
+function loadLockedFiles() {
+  try {
+    if (fs.existsSync(LOCKED_FILE)) {
+      const data = JSON.parse(fs.readFileSync(LOCKED_FILE, 'utf-8'));
+      if (Array.isArray(data)) return new Set(data.map(String));
+    }
+  } catch {}
+  return new Set();
+}
+
+function saveLockedFiles(lockedSet) {
+  try {
+    fs.writeFileSync(LOCKED_FILE, JSON.stringify([...lockedSet].sort(), null, 2), 'utf-8');
+  } catch {}
+}
+
+function getSafeFilePath(filename) {
+  const safeName = path.basename(String(filename || '')).trim();
+  if (!safeName || safeName === '.' || safeName === '..') return null;
+  const target = path.resolve(UPLOAD_DIR, safeName);
+  const base = path.resolve(UPLOAD_DIR);
+  if (!target.startsWith(base + path.sep)) return null;
+  return { safeName, target };
+}
+
 function fileIcon(name) {
   const ext = path.extname(name).toLowerCase();
   const map = {
-    '.pdf': '📄', '.doc': '📝', '.docx': '📝', '.xls': '📊', '.xlsx': '📊',
+    '.pdf': '📄', '.doc': '📝', '.docx': '📝', '.xls': '📊', '.xlsx': '📊', '.csv': '📊',
     '.ppt': '📽️', '.pptx': '📽️', '.zip': '📦', '.rar': '📦', '.7z': '📦',
-    '.tar': '📦', '.gz': '📦', '.mp3': '🎵', '.wav': '🎵', '.mp4': '🎬',
-    '.avi': '🎬', '.mkv': '🎬', '.mov': '🎬', '.jpg': '🖼️', '.jpeg': '🖼️',
-    '.png': '🖼️', '.gif': '🖼️', '.webp': '🖼️', '.txt': '📃', '.md': '📃',
-    '.json': '📃', '.py': '🐍', '.js': '⚡', '.ts': '⚡', '.html': '🌐',
-    '.css': '🎨', '.exe': '⚙️', '.apk': '📱'
+    '.tar': '📦', '.gz': '📦',
+    '.mp3': '🎵', '.wav': '🎵', '.ogg': '🎵', '.flac': '🎵', '.aac': '🎵', '.m4a': '🎵', '.opus': '🎵', '.wma': '🎵',
+    '.mp4': '🎬', '.avi': '🎬', '.mkv': '🎬', '.mov': '🎬', '.webm': '🎬', '.m4v': '🎬', '.ogv': '🎬',
+    '.jpg': '🖼️', '.jpeg': '🖼️', '.png': '🖼️', '.gif': '🖼️', '.webp': '🖼️', '.bmp': '🖼️', '.svg': '🖼️', '.ico': '🖼️',
+    '.txt': '📃', '.md': '📝', '.markdown': '📝', '.json': '📃', '.yaml': '📃', '.yml': '📃', '.xml': '📃', '.log': '📃',
+    '.py': '🐍', '.js': '⚡', '.ts': '⚡', '.jsx': '⚡', '.tsx': '⚡', '.html': '🌐', '.htm': '🌐',
+    '.css': '🎨', '.scss': '🎨', '.rs': '🦀', '.go': '🐹', '.sql': '🗄️', '.sh': '🐚', '.exe': '⚙️', '.apk': '📱'
   };
   return map[ext] || '📎';
 }
 
 function isImage(name) {
   const ext = path.extname(name).toLowerCase();
-  return ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'].includes(ext);
+  return ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.ico'].includes(ext);
+}
+
+function getPreviewType(name) {
+  const ext = path.extname(name).toLowerCase();
+  if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.ico'].includes(ext)) return 'image';
+  if (['.mp4', '.webm', '.ogv', '.mov', '.m4v', '.mkv', '.avi'].includes(ext)) return 'video';
+  if (['.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.opus', '.wma'].includes(ext)) return 'audio';
+  if (['.md', '.markdown'].includes(ext)) return 'markdown';
+  if (ext === '.pdf') return 'pdf';
+  if (ext === '.zip') return 'zip';
+  if (ext === '.json') return 'json';
+  if (ext === '.csv') return 'csv';
+  if ([
+    '.txt', '.log', '.py', '.js', '.ts', '.jsx', '.tsx', '.html', '.htm', '.css', '.scss',
+    '.xml', '.yaml', '.yml', '.sh', '.bash', '.ini', '.conf', '.cfg', '.toml', '.sql',
+    '.rs', '.go', '.java', '.c', '.cpp', '.h', '.hpp', '.env', '.gitignore', '.properties'
+  ].includes(ext)) return 'text';
+  return null;
 }
 
 function cleanupExpired() {
   try {
     const now = Date.now();
+    const locked = loadLockedFiles();
     const entries = fs.readdirSync(UPLOAD_DIR);
     for (const name of entries) {
-      if (name === 'chunks') continue;
+      if (name === 'chunks' || locked.has(name)) continue;
       const fp = path.join(UPLOAD_DIR, name);
       const stat = fs.statSync(fp);
       if (stat.isFile() && now - stat.mtimeMs > FILE_EXPIRE_HOURS * 3600 * 1000) {
@@ -118,9 +169,10 @@ function cleanupExpired() {
   } catch {}
 }
 
-function getFileInfo(name) {
+function getFileInfo(name, lockedSet = null) {
   if (name === 'chunks' || name.startsWith('part_')) return null;
   const fp = path.join(UPLOAD_DIR, name);
+  const locked = lockedSet || loadLockedFiles();
   try {
     const stat = fs.statSync(fp);
     if (!stat.isFile()) return null;
@@ -130,6 +182,8 @@ function getFileInfo(name) {
       sizeText: formatSize(stat.size),
       icon: fileIcon(name),
       isImage: isImage(name),
+      previewType: getPreviewType(name),
+      locked: locked.has(name),
       modified: new Date(stat.mtimeMs).toISOString(),
       url: `/download/${encodeURIComponent(name)}`
     };
@@ -266,10 +320,15 @@ Base: ${b} | Health: ${b}/api/status
 
 ## 文件
 curl -X POST ${b}/api/upload -F "file=@x.txt"     # 上传
-curl ${b}/api/info                                    # 列出文件
+curl ${b}/api/info                                    # 列出文件 (含 locked/previewType)
 curl -O ${b}/download/filename                        # 下载
-curl -X DELETE ${b}/api/file/filename                 # 删除
-curl -X DELETE ${b}/api/files                         # 清空
+curl ${b}/api/preview/raw/filename                    # 在线预览原始流(支持Range)
+curl ${b}/api/preview/text/filename                   # 在线预览文本/MD/JSON/CSV
+curl ${b}/api/preview/zip/filename                    # 查看ZIP压缩包目录
+curl "${b}/api/preview/zip/filename/entry?path=a.txt" # 预览ZIP内单个文件
+curl -X POST ${b}/api/file/filename/lock -H "Content-Type: application/json" -d '{"locked":true}'  # 锁定/解锁文件(防自动/误删)
+curl -X DELETE ${b}/api/file/filename                 # 删除(已锁定返回403)
+curl -X DELETE ${b}/api/files                         # 清空未锁定文件(保留锁定文件)
 
 ## 文字
 curl -X POST ${b}/api/text/json -H "Content-Type: application/json" -d '{"text":"hello"}'  # 发文字(AI推荐)
@@ -407,30 +466,238 @@ app.get('/api/thumbnail/:filename', (req, res) => {
   res.sendFile(fp);
 });
 
-// DELETE /api/file/:filename → 删除文件
-app.delete('/api/file/:filename', (req, res) => {
-  const fp = path.join(UPLOAD_DIR, req.params.filename);
-  if (fs.existsSync(fp)) {
-    fs.unlinkSync(fp);
+function parseZipDirectory(buf) {
+  // Locate End of Central Directory (0x06054b50)
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
   }
-  broadcast({ type: 'file_removed', name: req.params.filename });
-  res.json({ ok: true, deleted: req.params.filename });
+  if (eocdOffset === -1) throw new Error('无效的 ZIP 压缩包');
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  const entries = [];
+  let pos = cdOffset;
+  for (let i = 0; i < totalEntries && pos + 46 <= buf.length; i++) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const flags = buf.readUInt16LE(pos + 8);
+    const method = buf.readUInt16LE(pos + 10);
+    const modTime = buf.readUInt16LE(pos + 12);
+    const modDate = buf.readUInt16LE(pos + 14);
+    const compressSize = buf.readUInt32LE(pos + 20);
+    const fileSize = buf.readUInt32LE(pos + 24);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localHeaderOffset = buf.readUInt32LE(pos + 42);
+    const nameBuf = buf.subarray(pos + 46, pos + 46 + nameLen);
+    const name = nameBuf.toString('utf8');
+    const year = ((modDate >> 9) & 0x7f) + 1980;
+    const month = String((modDate >> 5) & 0x0f).padStart(2, '0');
+    const day = String(modDate & 0x1f).padStart(2, '0');
+    const hour = String((modTime >> 11) & 0x1f).padStart(2, '0');
+    const min = String((modTime >> 5) & 0x3f).padStart(2, '0');
+    const isDir = name.endsWith('/');
+    entries.push({
+      name,
+      rawName: name,
+      isDir,
+      size: fileSize,
+      sizeText: formatSize(fileSize),
+      compressSize,
+      method,
+      flags,
+      localHeaderOffset,
+      modified: `${year}-${month}-${day} ${hour}:${min}`,
+      previewType: isDir ? null : getPreviewType(name)
+    });
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+function extractZipEntry(buf, entry) {
+  const lh = entry.localHeaderOffset;
+  if (lh + 30 > buf.length || buf.readUInt32LE(lh) !== 0x04034b50) {
+    throw new Error('ZIP 条目头损坏');
+  }
+  const nameLen = buf.readUInt16LE(lh + 26);
+  const extraLen = buf.readUInt16LE(lh + 28);
+  const dataStart = lh + 30 + nameLen + extraLen;
+  const compData = buf.subarray(dataStart, dataStart + entry.compressSize);
+  if (entry.method === 0) return compData;
+  if (entry.method === 8) return zlib.inflateRawSync(compData);
+  throw new Error(`不支持的压缩算法 (${entry.method})`);
+}
+
+// GET /api/preview/raw/:filename → 在线预览原始文件流 (支持 Range)
+app.get('/api/preview/raw/:filename', (req, res) => {
+  const resolved = getSafeFilePath(req.params.filename);
+  if (!resolved || !fs.existsSync(resolved.target)) {
+    return res.status(404).json({ detail: '文件不存在' });
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const ext = path.extname(resolved.safeName).toLowerCase();
+  if (ext === '.html' || ext === '.htm') {
+    res.type('text/plain; charset=utf-8');
+  }
+  res.sendFile(resolved.target);
 });
 
-// DELETE /api/files → 清空所有文件
+// GET /api/preview/text/:filename → 在线预览文本/MD/JSON/CSV
+app.get('/api/preview/text/:filename', (req, res) => {
+  const resolved = getSafeFilePath(req.params.filename);
+  if (!resolved || !fs.existsSync(resolved.target)) {
+    return res.status(404).json({ detail: '文件不存在' });
+  }
+  const stat = fs.statSync(resolved.target);
+  const readLen = Math.min(stat.size, MAX_PREVIEW_BYTES);
+  const fd = fs.openSync(resolved.target, 'r');
+  const buf = Buffer.alloc(readLen);
+  try {
+    fs.readSync(fd, buf, 0, readLen, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  res.json({
+    name: resolved.safeName,
+    size: stat.size,
+    truncated: stat.size > MAX_PREVIEW_BYTES,
+    previewType: getPreviewType(resolved.safeName) || 'text',
+    content: buf.toString('utf-8')
+  });
+});
+
+// GET /api/preview/zip/:filename → 查看 ZIP 压缩包目录
+app.get('/api/preview/zip/:filename', (req, res) => {
+  const resolved = getSafeFilePath(req.params.filename);
+  if (!resolved || !fs.existsSync(resolved.target)) {
+    return res.status(404).json({ detail: '文件不存在' });
+  }
+  try {
+    const buf = fs.readFileSync(resolved.target);
+    const all = parseZipDirectory(buf);
+    let totalFiles = 0, totalDirs = 0, totalSize = 0, totalCompressSize = 0;
+    for (const e of all) {
+      if (e.isDir) totalDirs++;
+      else {
+        totalFiles++;
+        totalSize += e.size;
+        totalCompressSize += e.compressSize;
+      }
+    }
+    const maxEntries = 2000;
+    const entries = all.slice(0, maxEntries).map(({ method, flags, localHeaderOffset, ...rest }) => rest);
+    res.json({
+      name: resolved.safeName,
+      entries,
+      totalFiles,
+      totalDirs,
+      totalSize,
+      totalSizeText: formatSize(totalSize),
+      totalCompressSize,
+      totalCompressText: formatSize(totalCompressSize),
+      truncated: all.length > maxEntries
+    });
+  } catch (e) {
+    res.status(400).json({ detail: `读取 ZIP 失败: ${e.message}` });
+  }
+});
+
+// GET /api/preview/zip/:filename/entry → 在线预览 ZIP 压缩包内单个文件
+app.get('/api/preview/zip/:filename/entry', (req, res) => {
+  const resolved = getSafeFilePath(req.params.filename);
+  if (!resolved || !fs.existsSync(resolved.target)) {
+    return res.status(404).json({ detail: '文件不存在' });
+  }
+  const entryPath = String(req.query.path || '');
+  const rawMode = String(req.query.raw || '0') === '1';
+  try {
+    const buf = fs.readFileSync(resolved.target);
+    const all = parseZipDirectory(buf);
+    const entry = all.find(e => e.rawName === entryPath || e.name === entryPath);
+    if (!entry) return res.status(404).json({ detail: '压缩包内未找到该文件' });
+    if (entry.isDir) return res.status(400).json({ detail: '不支持预览文件夹' });
+    if (entry.size > MAX_ZIP_ENTRY_PREVIEW_BYTES) {
+      return res.status(413).json({ detail: '压缩包内单文件超过 10MB，请下载后查看' });
+    }
+    const data = extractZipEntry(buf, entry);
+    if (rawMode) {
+      let ct = mime.lookup(entry.name) || 'application/octet-stream';
+      if (ct === 'text/html') ct = 'application/octet-stream';
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.type(ct).send(data);
+    }
+    const truncated = data.length > MAX_PREVIEW_BYTES;
+    res.json({
+      name: entry.name,
+      size: data.length,
+      truncated,
+      previewType: getPreviewType(entry.name) || 'text',
+      content: data.subarray(0, MAX_PREVIEW_BYTES).toString('utf-8')
+    });
+  } catch (e) {
+    res.status(400).json({ detail: `读取压缩包内文件失败: ${e.message}` });
+  }
+});
+
+// POST /api/file/:filename/lock → 锁定或解锁文件
+app.post('/api/file/:filename/lock', (req, res) => {
+  const resolved = getSafeFilePath(req.params.filename);
+  if (!resolved || !fs.existsSync(resolved.target)) {
+    return res.status(404).json({ detail: '文件不存在' });
+  }
+  const locked = loadLockedFiles();
+  let newState;
+  if (req.body && req.body.locked !== undefined && req.body.locked !== null) {
+    newState = Boolean(req.body.locked);
+  } else {
+    newState = !locked.has(resolved.safeName);
+  }
+  if (newState) locked.add(resolved.safeName);
+  else locked.delete(resolved.safeName);
+  saveLockedFiles(locked);
+  broadcast({ type: 'file_lock_changed', name: resolved.safeName, locked: newState });
+  res.json({ ok: true, name: resolved.safeName, locked: newState });
+});
+
+// DELETE /api/file/:filename → 删除文件
+app.delete('/api/file/:filename', (req, res) => {
+  const resolved = getSafeFilePath(req.params.filename);
+  if (!resolved || !fs.existsSync(resolved.target)) {
+    return res.status(404).json({ detail: '文件不存在' });
+  }
+  if (loadLockedFiles().has(resolved.safeName)) {
+    return res.status(403).json({ detail: '文件已锁定，无法删除，请先解锁' });
+  }
+  fs.unlinkSync(resolved.target);
+  broadcast({ type: 'file_removed', name: resolved.safeName });
+  res.json({ ok: true, deleted: resolved.safeName });
+});
+
+// DELETE /api/files → 清空未锁定文件
 app.delete('/api/files', (req, res) => {
+  const locked = loadLockedFiles();
   let n = 0;
+  let skipped = 0;
   try {
     for (const f of fs.readdirSync(UPLOAD_DIR)) {
       const fp = path.join(UPLOAD_DIR, f);
       if (fs.statSync(fp).isFile()) {
+        if (locked.has(f)) {
+          skipped++;
+          continue;
+        }
         fs.unlinkSync(fp);
         n++;
       }
     }
   } catch {}
-  broadcast({ type: 'files_cleared' });
-  res.json({ ok: true, deletedCount: n });
+  broadcast({ type: 'files_cleared', keptLocked: skipped > 0 });
+  res.json({ ok: true, deletedCount: n, skippedLockedCount: skipped });
 });
 
 // POST /api/text → 表单发文字

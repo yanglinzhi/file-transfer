@@ -1,6 +1,7 @@
 # 运行时生成
 uploads/
 history.json
+locked_files.json
 *.db
 
 # Python
